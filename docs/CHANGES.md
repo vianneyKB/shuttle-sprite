@@ -14,10 +14,6 @@ branch `routine/issue-94` → `Dev` · closes #94 · no migration
 | Item | Why |
 |---|---|
 | `public/public/{favicon.ico,placeholder.svg,robots.txt}` | `public/` is copied verbatim into `dist/`, so a nested `public/public/` was published at `/shuttle-sprite/public/…`, where nothing links to it. The nested `robots.txt` had *different* rules from the real one, so a crawler that found it got the wrong answer about what is crawlable. Checked for references first — nothing in the source, HTML, sitemap or docs points at them — and confirmed after the build that the real `favicon.ico`, `placeholder.svg` and `robots.txt` still ship and `dist/public/` is gone. |
-## 2026-11-29 — #88 Put payment_provider / payment_ref back in the ride request guard
-branch `routine/issue-88` → `Dev` · closes #88 · migration `20261129143535_restore_ride_request_payment_ref_guard.sql`
-
-**Why:** 20260924041653 added both columns to `ride_requests_guard_customer_update()` on purpose and said why — "a customer who could point payment_ref at somebody else's paid transaction would get the same result for free". 20260928150000 then recreated the same function to add the fare columns and did not carry those two forward. `create or replace` does not merge bodies, so the later definition won and the guard has been missing them ever since, while the booking guard from that same 2026-09-24 migration still has them. Two tables, the same rule, enforced differently. What it allowed in practice: `ride_requests_update` lets a customer write to their own row while the *ride* status is `awaiting`, and a prepay ride stays `awaiting` until an operator confirms it — including after it has been paid. So a passenger could null out `payment_ref` and `payment_provider` on their own paid ride, leaving `payment_status = 'paid'` with nothing tying it to a charge in the provider's dashboard.
 
 ### Changed
 | Item | Why |
@@ -43,6 +39,14 @@ branch `routine/issue-88` → `Dev` · closes #88 · migration `20261129143535_r
 
 ---
 
+## 2026-11-29 — #88 Put payment_provider / payment_ref back in the ride request guard
+branch `routine/issue-88` → `Dev` · closes #88 · migration `20261129143535_restore_ride_request_payment_ref_guard.sql`
+
+**Why:** 20260924041653 added both columns to `ride_requests_guard_customer_update()` on purpose and said why — "a customer who could point payment_ref at somebody else's paid transaction would get the same result for free". 20260928150000 then recreated the same function to add the fare columns and did not carry those two forward. `create or replace` does not merge bodies, so the later definition won and the guard has been missing them ever since, while the booking guard from that same 2026-09-24 migration still has them. Two tables, the same rule, enforced differently. What it allowed in practice: `ride_requests_update` lets a customer write to their own row while the *ride* status is `awaiting`, and a prepay ride stays `awaiting` until an operator confirms it — including after it has been paid. So a passenger could null out `payment_ref` and `payment_provider` on their own paid ride, leaving `payment_status = 'paid'` with nothing tying it to a charge in the provider's dashboard.
+
+### Changed
+| Item | Why |
+|---|---|
 | `ride_requests_guard_customer_update()` — `payment_provider` and `payment_ref` restored to the payment-state block | Back to what 20260924041653 intended, with the fare block from 20260928150000 unchanged. Recreated whole because a plpgsql body cannot be patched in place, which is the same mechanism that caused the regression. |
 
 ### Added
@@ -50,6 +54,22 @@ branch `routine/issue-88` → `Dev` · closes #88 · migration `20261129143535_r
 |---|---|
 | Two `tests.denied` cases in the existing "a passenger cannot rewrite the money" block | A passenger setting `payment_ref` or `payment_provider` on their own awaiting request is refused, beside the fare and `payment_status` cases that were already there. The comment names the migration that dropped them, so the next person to recreate this function sees why the lines matter. |
 | A `#88` block covering the reachable version | Sets up a *paid* prepay ride — still `awaiting`, so still inside the customer UPDATE policy — and asserts clearing the reference is refused and the stored reference survives. This is the case that made the gap exploitable rather than theoretical, so it gets its own test. |
+
+### Verification
+| Command | Result |
+|---|---|
+| Migration replay + RLS tests, scratch Postgres 16 | `RLS tests passed` — all 25 migrations apply from an empty database |
+| Deleted the new migration and re-ran the database suite | `ERROR: should have been refused but succeeded: update public.ride_requests set payment_ref = 'forged'` — the hole is real, and the tests catch it rather than describing it |
+| `npm run lint` / `typecheck` / `test` / `build` / `check:bundle` | 0 errors (8 pre-existing warnings), clean, 257 passed, clean, within budget |
+
+### Not changed (deliberately)
+| Item | Why |
+|---|---|
+| The amount check in `mark_payment_paid()` | It is what actually stopped this being a free ride: a cheap payment still cannot settle an expensive fare, whatever the reference says. This change restores the second line of defence, not the first. |
+| The customer UPDATE policy still reaches a paid ride | Narrowing it to unpaid rows would be the deeper fix, but the policy is shared with cancelling, and a passenger must keep being able to cancel. The guard is the right layer for a column rule. |
+
+---
+
 ## 2026-11-29 — #87 Tell a lost payment apart from a rejected one
 branch `routine/issue-87` → `Dev` · closes #87 · migration `20261129143050_payment_webhook_retryable_errors.sql`
 
