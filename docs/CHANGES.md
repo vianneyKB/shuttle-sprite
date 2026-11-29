@@ -5,6 +5,45 @@ Full task plan and review: https://claude.ai/artifact/Rcp1nVDs7WbT8Wt2hUFFaz
 
 ---
 
+## 2026-11-29 — #87 Tell a lost payment apart from a rejected one
+branch `routine/issue-87` → `Dev` · closes #87 · migration `20261129143050_payment_webhook_retryable_errors.sql`
+
+**Why:** `payment-webhook` mapped every error from `mark_payment_paid()` to HTTP 422, on the reasoning in its own comment — "retrying will not help — the amount or the reference is wrong". That is true of four refusals and false of everything else. A connection timeout, a statement timeout and a restart all arrive as the same error object, and both Paystack and Stripe read a 4xx as "the endpoint rejected this event" and stop retrying. So a charge that landed during a thirty-second blip was lost for good: the ride stayed `pending`, and `settle_payment_on_complete()` then refused to let the operator complete it, so the fare could never be collected on board either. The money had left the passenger's account and there was no path back to it but hand-written SQL. The fix is to say which kind of failure it was, in the one place that knows: Postgres.
+
+### Added
+| Item | Why |
+|---|---|
+| `SETTLE_REJECTED` and `settleFailureStatus()` in `supabase/functions/_shared/http.ts` | The 422-or-5xx decision is money logic, and the Edge Functions themselves need Deno so the suite cannot load them. Three lines in the file that already holds `fail` and `messageOf` puts the rule where a test can reach it — the same arrangement `to_minor_units` / `toMinorUnits` already uses for a value the SQL and the TypeScript both have to agree on. |
+| 3 tests in `supabase/functions/_shared/__tests__/payments.test.ts` | 422 for `22023` only; 500 for a statement timeout, a connection failure, a unique violation and a missing code; and one that pins the literal `22023`, so renaming it in the migration without renaming it here fails rather than retrying a rejected payment forever. |
+| A `#87` block in `supabase/tests/20_rls.sql` | The half the TypeScript cannot check: that the SQL really raises `22023` for a short amount, an unknown reference and a currency mismatch, and that the exact fare still settles and a replay is still idempotent. |
+
+### Changed
+| Item | Why |
+|---|---|
+| `mark_payment_paid()` — the four refusals raise `using errcode = '22023'` | `invalid_parameter_value` is already the closest standard code for "this input can never be valid". Nothing else about the function changed: same arguments, same return type, same lookup order, same idempotence. Recreated whole because a plpgsql body cannot be patched in place. |
+| `payment-webhook` — `fail(error.message, settleFailureStatus(error.code))` | A refusal still ends the provider's retries; a blip now gets a 5xx and is retried. `error.code` carries the SQLSTATE through PostgREST. |
+| The same handler logs `error.code` | When a payment does go missing, the first question is which kind of failure it was, and the log did not say. |
+
+### Verification
+| Command | Result |
+|---|---|
+| `npm run lint` | 0 errors, 8 pre-existing shadcn warnings |
+| `npm run typecheck` | clean |
+| `npm test` | 260 passed (257 before this branch and #86) |
+| `npm run build` | clean |
+| `npm run check:bundle` | within the 200 kB budget |
+| Migration replay + RLS tests against a scratch Postgres 16 | `RLS tests passed` — all 24 migrations apply from an empty database |
+| Removed one `using errcode` and re-ran the database suite | `ERROR: a short payment must raise 22023, got P0001`, so the new SQL block holds the contract rather than merely describing it |
+
+### Not changed (deliberately)
+| Item | Why |
+|---|---|
+| `create-checkout-session` still answers 400 for any `start_payment` error | No money has moved at that point: the passenger sees the error and presses **Pay now** again. A transient failure there costs a retry, not a payment. |
+| A unique-violation on `payment_ref` now returns 5xx, so the provider retries it | It cannot succeed on a retry either, but 5xx is still the safer answer: the provider surfaces a failing endpoint, where a 422 would drop the charge silently. Reaching that state needs a hand-written `payment_ref`, which is #88. |
+| No record is kept of a *second* charge for the same ride | That is #91, and it needs somewhere to write it. Out of scope here. |
+
+---
+
 ## 2026-11-29 — #86 Operators and admins redirected off their own dashboard on a direct page load
 branch `routine/issue-86` → `Dev` · closes #86 · no migration
 
