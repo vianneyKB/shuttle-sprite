@@ -39,6 +39,40 @@ branch `routine/issue-94` → `Dev` · closes #94 · no migration
 
 ---
 
+## 2026-11-29 — #86 Operators and admins redirected off their own dashboard on a direct page load
+branch `routine/issue-86` → `Dev` · closes #86 · no migration
+
+**Why:** `RoleRoute` guards `/operator` and `/admin` by waiting while `loading` is true and then redirecting anyone whose role list does not match. `AuthProvider` cleared `loading` as soon as the *session* resolved, but launched the `user_roles` lookup with `void` and never waited for it — so there was a render with the user signed in, `loading` false and `roles` still `[]`, which the guard can only read as "no role". Every direct load of `/operator`, and every refresh on it, sent the operator to the passenger home page; the console was reachable only by clicking the header link afterwards, once the roles had landed. The guard was never wrong. The state handed to it was. `routeGuards.test.tsx:113` was written for exactly this hazard — its docstring names it — but it mocks `useAuth`, so it pinned the guard's behaviour for a state the provider never actually produced, and `gotoOperator` in the end-to-end journey clicks the header link rather than loading the URL, so neither suite could see it.
+
+### Changed
+| Item | Why |
+|---|---|
+| `AuthContext.tsx` — the `getSession()` callback is `async` and `await`s `fetchRoles` before `setLoading(false)` | `loading` now means "the session *and* the roles are settled", which is what both guards already assumed it meant. Two lines, and it removes a `void`. |
+| The same `setLoading(false)` moved into a `finally` | Awaiting introduced a new way to hang: a roles query that throws would have left `loading` true forever and the page stuck on "Loading…". `finally` turns a failed lookup back into a redirect, which is the pre-existing behaviour. |
+
+### Added
+| Item | Why |
+|---|---|
+| `src/context/__tests__/AuthContext.test.tsx` — 2 tests over the real `AuthProvider` with a stubbed Supabase client | The first pins the only moment the bug existed: after the provider has asked for the roles and before that query answers, the context must still report `loading`. The mock exposes `rolesQueried` so the test can tell the session has been processed *without* reading `loading`, which is the thing under test — an earlier version asserted on the rendered state instead and passed against the unfixed code, because React batches the two updates into one render when the roles resolve in the same tick. The second checks a visitor with no session still stops loading, so the new `await` cannot strand the signed-out path. |
+
+### Verification
+| Command | Result |
+|---|---|
+| `npm run lint` | 0 errors, 8 pre-existing shadcn warnings |
+| `npm run typecheck` | clean |
+| `npm test` | 259 passed (257 before) |
+| `npm run build` | clean |
+| `npm run check:bundle` | gzip 168.37 kB of a 200 kB budget — OK |
+| Reverted `AuthContext.tsx` and re-ran the new test | Fails with "Unable to find an element with the text: Loading…", so the test holds the fix in place |
+
+### Not changed (deliberately)
+| Item | Why |
+|---|---|
+| The `onAuthStateChange` branch still fetches roles in a `setTimeout` without awaiting | `loading` is already false by the time it fires, and it only ever *adds* roles — `setRoles` is not called until the data arrives, so a token refresh cannot blank an operator's role mid-session. Sign-in lands on `/`, which is not role-guarded. |
+| The three oldest change-log entries (#40, #39, #38 at the top of this file) have no `---` between them | Pre-existing damage from an earlier merge, not this branch's to repair. Flagged in the PR instead. |
+
+---
+
 ## 2026-11-11 — #40 Playwright E2E: signup → route → request → confirm → status
 branch `routine/issue-40` → `Dev` · closes #40 · no migration
 
