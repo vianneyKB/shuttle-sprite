@@ -106,6 +106,30 @@ begin;
   select tests.denied(format('update public.ride_requests set payment_status = ''paid'' where id = %L', :'req1'));
   select tests.denied(format('update public.ride_requests set passengers = 20 where id = %L', :'req1'));
   select tests.denied(format('update public.ride_requests set customer_id = %L where id = %L', :'PAX2', :'req1'));
+  -- #88: the provider reference is the only link between a ride and the money
+  -- in the provider's dashboard. 20260928150000 dropped these two from the
+  -- guard by recreating it without them; the booking guard always had them.
+  select tests.denied(format('update public.ride_requests set payment_ref = ''forged'' where id = %L', :'req1'));
+  select tests.denied(format('update public.ride_requests set payment_provider = ''stripe'' where id = %L', :'req1'));
+rollback;
+
+-- #88  A paid ride is still `awaiting` until an operator confirms it, so the
+-- customer UPDATE policy still applies to it. Clearing the reference there was
+-- the reachable version of the hole: payment_status stays 'paid' with nothing
+-- left to reconcile it against.
+begin;
+  update public.ride_requests
+     set payment_method = 'prepay', payment_status = 'paid',
+         payment_provider = 'paystack', payment_ref = 'ref-88-0000'
+   where notes = 'pax1 ride';
+  set local role authenticated;
+  select set_config('request.jwt.claim.sub', :'PAX1', true);
+  select tests.denied(format('update public.ride_requests set payment_ref = null, payment_provider = null where id = %L', :'req1'));
+  do $$
+  begin
+    assert (select payment_ref from public.ride_requests where notes = 'pax1 ride') = 'ref-88-0000',
+      'the reference on a paid ride survives a passenger write';
+  end $$;
 rollback;
 
 -- A passenger must not reach another passenger's row at all.
