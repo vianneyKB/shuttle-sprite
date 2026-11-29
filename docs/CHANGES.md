@@ -5,6 +5,129 @@ Full task plan and review: https://claude.ai/artifact/Rcp1nVDs7WbT8Wt2hUFFaz
 
 ---
 
+## 2026-11-29 — #94 Housekeeping: dead public/public, split README table, stale comment, misplaced deps
+branch `routine/issue-94` → `Dev` · closes #94 · no migration
+
+**Why:** four unrelated one-to-three-line corrections, filed and landed together because each is smaller than the overhead of its own branch. Three are documentation that had drifted from the code; one is three files that were being published where nothing reads them, one of which actively contradicted the file it was a copy of.
+
+### Removed
+| Item | Why |
+|---|---|
+| `public/public/{favicon.ico,placeholder.svg,robots.txt}` | `public/` is copied verbatim into `dist/`, so a nested `public/public/` was published at `/shuttle-sprite/public/…`, where nothing links to it. The nested `robots.txt` had *different* rules from the real one, so a crawler that found it got the wrong answer about what is crawlable. Checked for references first — nothing in the source, HTML, sitemap or docs points at them — and confirmed after the build that the real `favicon.ico`, `placeholder.svg` and `robots.txt` still ship and `dist/public/` is gone. |
+## 2026-11-29 — #88 Put payment_provider / payment_ref back in the ride request guard
+branch `routine/issue-88` → `Dev` · closes #88 · migration `20261129143535_restore_ride_request_payment_ref_guard.sql`
+
+**Why:** 20260924041653 added both columns to `ride_requests_guard_customer_update()` on purpose and said why — "a customer who could point payment_ref at somebody else's paid transaction would get the same result for free". 20260928150000 then recreated the same function to add the fare columns and did not carry those two forward. `create or replace` does not merge bodies, so the later definition won and the guard has been missing them ever since, while the booking guard from that same 2026-09-24 migration still has them. Two tables, the same rule, enforced differently. What it allowed in practice: `ride_requests_update` lets a customer write to their own row while the *ride* status is `awaiting`, and a prepay ride stays `awaiting` until an operator confirms it — including after it has been paid. So a passenger could null out `payment_ref` and `payment_provider` on their own paid ride, leaving `payment_status = 'paid'` with nothing tying it to a charge in the provider's dashboard.
+
+### Changed
+| Item | Why |
+|---|---|
+| `README.md` — the Scripts table is one table again | Three orphan rows sat after a fenced code block in the middle of the **Tests** section, rendering as a stray one-row table. Two of them (`preview`, `deploy`) duplicated rows already in the Scripts table, so they are deleted; `check:bundle` was the only one carrying information and moves into the Scripts table beside the other verify steps, where someone looking for it will actually find it. |
+| `src/hooks/usePayments.ts` — the `useStartCheckout` comment | It said the provider is chosen "from the `PAYMENT_PROVIDER` secret", which stopped being true at 20261001041100: it is resolved in Postgres from the operator who owns the vehicle or route, and `PAYMENT_PROVIDER` is only the fallback for an operator with no settings row. The README already describes it correctly, so the two disagreed. |
+| `package.json` — `gh-pages` and `@types/leaflet` moved to `devDependencies` | Neither can be imported at runtime: one is the deploy CLI, the other is type definitions erased at compile time. No effect on bundle size — nothing imports them — but a production install was pulling `gh-pages` and its dependency tree for nothing, and the dependency split stopped carrying any meaning. |
+
+### Verification
+| Command | Result |
+|---|---|
+| `npm run lint` | 0 errors, 8 pre-existing shadcn warnings |
+| `npm run typecheck` | clean — `@types/leaflet` is still resolved from `devDependencies` |
+| `npm test` | 257 passed |
+| `npm run build` | clean; `dist/` still contains `favicon.ico`, `placeholder.svg`, `robots.txt` and `sitemap.xml`, and no longer contains `public/` |
+| `npm run check:bundle` | within the 200 kB budget |
+| `git diff package-lock.json` | only the two moved entries plus `"dev": true` markers on the `gh-pages` tree — no version changes |
+
+### Not changed (deliberately)
+| Item | Why |
+|---|---|
+| The `shuttle-sprite.lovable.app` host in `robots.txt`, `sitemap.xml` and `PageSeo` | That is #92, and it needs an owner decision about which domain is actually the public one. Deleting a duplicate file is not the same as settling that. |
+
+---
+
+| `ride_requests_guard_customer_update()` — `payment_provider` and `payment_ref` restored to the payment-state block | Back to what 20260924041653 intended, with the fare block from 20260928150000 unchanged. Recreated whole because a plpgsql body cannot be patched in place, which is the same mechanism that caused the regression. |
+
+### Added
+| Item | Why |
+|---|---|
+| Two `tests.denied` cases in the existing "a passenger cannot rewrite the money" block | A passenger setting `payment_ref` or `payment_provider` on their own awaiting request is refused, beside the fare and `payment_status` cases that were already there. The comment names the migration that dropped them, so the next person to recreate this function sees why the lines matter. |
+| A `#88` block covering the reachable version | Sets up a *paid* prepay ride — still `awaiting`, so still inside the customer UPDATE policy — and asserts clearing the reference is refused and the stored reference survives. This is the case that made the gap exploitable rather than theoretical, so it gets its own test. |
+## 2026-11-29 — #87 Tell a lost payment apart from a rejected one
+branch `routine/issue-87` → `Dev` · closes #87 · migration `20261129143050_payment_webhook_retryable_errors.sql`
+
+**Why:** `payment-webhook` mapped every error from `mark_payment_paid()` to HTTP 422, on the reasoning in its own comment — "retrying will not help — the amount or the reference is wrong". That is true of four refusals and false of everything else. A connection timeout, a statement timeout and a restart all arrive as the same error object, and both Paystack and Stripe read a 4xx as "the endpoint rejected this event" and stop retrying. So a charge that landed during a thirty-second blip was lost for good: the ride stayed `pending`, and `settle_payment_on_complete()` then refused to let the operator complete it, so the fare could never be collected on board either. The money had left the passenger's account and there was no path back to it but hand-written SQL. The fix is to say which kind of failure it was, in the one place that knows: Postgres.
+
+### Added
+| Item | Why |
+|---|---|
+| `SETTLE_REJECTED` and `settleFailureStatus()` in `supabase/functions/_shared/http.ts` | The 422-or-5xx decision is money logic, and the Edge Functions themselves need Deno so the suite cannot load them. Three lines in the file that already holds `fail` and `messageOf` puts the rule where a test can reach it — the same arrangement `to_minor_units` / `toMinorUnits` already uses for a value the SQL and the TypeScript both have to agree on. |
+| 3 tests in `supabase/functions/_shared/__tests__/payments.test.ts` | 422 for `22023` only; 500 for a statement timeout, a connection failure, a unique violation and a missing code; and one that pins the literal `22023`, so renaming it in the migration without renaming it here fails rather than retrying a rejected payment forever. |
+| A `#87` block in `supabase/tests/20_rls.sql` | The half the TypeScript cannot check: that the SQL really raises `22023` for a short amount, an unknown reference and a currency mismatch, and that the exact fare still settles and a replay is still idempotent. |
+
+### Changed
+| Item | Why |
+|---|---|
+| `mark_payment_paid()` — the four refusals raise `using errcode = '22023'` | `invalid_parameter_value` is already the closest standard code for "this input can never be valid". Nothing else about the function changed: same arguments, same return type, same lookup order, same idempotence. Recreated whole because a plpgsql body cannot be patched in place. |
+| `payment-webhook` — `fail(error.message, settleFailureStatus(error.code))` | A refusal still ends the provider's retries; a blip now gets a 5xx and is retried. `error.code` carries the SQLSTATE through PostgREST. |
+| The same handler logs `error.code` | When a payment does go missing, the first question is which kind of failure it was, and the log did not say. |
+
+### Verification
+| Command | Result |
+|---|---|
+| Migration replay + RLS tests, scratch Postgres 16 | `RLS tests passed` — all 25 migrations apply from an empty database |
+| Deleted the new migration and re-ran the database suite | `ERROR: should have been refused but succeeded: update public.ride_requests set payment_ref = 'forged'` — the hole is real, and the tests catch it rather than describing it |
+| `npm run lint` / `typecheck` / `test` / `build` / `check:bundle` | 0 errors (8 pre-existing warnings), clean, 257 passed, clean, within budget |
+| `npm run lint` | 0 errors, 8 pre-existing shadcn warnings |
+| `npm run typecheck` | clean |
+| `npm test` | 260 passed (257 before this branch and #86) |
+| `npm run build` | clean |
+| `npm run check:bundle` | within the 200 kB budget |
+| Migration replay + RLS tests against a scratch Postgres 16 | `RLS tests passed` — all 24 migrations apply from an empty database |
+| Removed one `using errcode` and re-ran the database suite | `ERROR: a short payment must raise 22023, got P0001`, so the new SQL block holds the contract rather than merely describing it |
+
+### Not changed (deliberately)
+| Item | Why |
+|---|---|
+| The amount check in `mark_payment_paid()` | It is what actually stopped this being a free ride: a cheap payment still cannot settle an expensive fare, whatever the reference says. This change restores the second line of defence, not the first. |
+| The customer UPDATE policy still reaches a paid ride | Narrowing it to unpaid rows would be the deeper fix, but the policy is shared with cancelling, and a passenger must keep being able to cancel. The guard is the right layer for a column rule. |
+| `create-checkout-session` still answers 400 for any `start_payment` error | No money has moved at that point: the passenger sees the error and presses **Pay now** again. A transient failure there costs a retry, not a payment. |
+| A unique-violation on `payment_ref` now returns 5xx, so the provider retries it | It cannot succeed on a retry either, but 5xx is still the safer answer: the provider surfaces a failing endpoint, where a 422 would drop the charge silently. Reaching that state needs a hand-written `payment_ref`, which is #88. |
+| No record is kept of a *second* charge for the same ride | That is #91, and it needs somewhere to write it. Out of scope here. |
+
+---
+
+## 2026-11-29 — #86 Operators and admins redirected off their own dashboard on a direct page load
+branch `routine/issue-86` → `Dev` · closes #86 · no migration
+
+**Why:** `RoleRoute` guards `/operator` and `/admin` by waiting while `loading` is true and then redirecting anyone whose role list does not match. `AuthProvider` cleared `loading` as soon as the *session* resolved, but launched the `user_roles` lookup with `void` and never waited for it — so there was a render with the user signed in, `loading` false and `roles` still `[]`, which the guard can only read as "no role". Every direct load of `/operator`, and every refresh on it, sent the operator to the passenger home page; the console was reachable only by clicking the header link afterwards, once the roles had landed. The guard was never wrong. The state handed to it was. `routeGuards.test.tsx:113` was written for exactly this hazard — its docstring names it — but it mocks `useAuth`, so it pinned the guard's behaviour for a state the provider never actually produced, and `gotoOperator` in the end-to-end journey clicks the header link rather than loading the URL, so neither suite could see it.
+
+### Changed
+| Item | Why |
+|---|---|
+| `AuthContext.tsx` — the `getSession()` callback is `async` and `await`s `fetchRoles` before `setLoading(false)` | `loading` now means "the session *and* the roles are settled", which is what both guards already assumed it meant. Two lines, and it removes a `void`. |
+| The same `setLoading(false)` moved into a `finally` | Awaiting introduced a new way to hang: a roles query that throws would have left `loading` true forever and the page stuck on "Loading…". `finally` turns a failed lookup back into a redirect, which is the pre-existing behaviour. |
+
+### Added
+| Item | Why |
+|---|---|
+| `src/context/__tests__/AuthContext.test.tsx` — 2 tests over the real `AuthProvider` with a stubbed Supabase client | The first pins the only moment the bug existed: after the provider has asked for the roles and before that query answers, the context must still report `loading`. The mock exposes `rolesQueried` so the test can tell the session has been processed *without* reading `loading`, which is the thing under test — an earlier version asserted on the rendered state instead and passed against the unfixed code, because React batches the two updates into one render when the roles resolve in the same tick. The second checks a visitor with no session still stops loading, so the new `await` cannot strand the signed-out path. |
+
+### Verification
+| Command | Result |
+|---|---|
+| `npm run lint` | 0 errors, 8 pre-existing shadcn warnings |
+| `npm run typecheck` | clean |
+| `npm test` | 259 passed (257 before) |
+| `npm run build` | clean |
+| `npm run check:bundle` | gzip 168.37 kB of a 200 kB budget — OK |
+| Reverted `AuthContext.tsx` and re-ran the new test | Fails with "Unable to find an element with the text: Loading…", so the test holds the fix in place |
+
+### Not changed (deliberately)
+| Item | Why |
+|---|---|
+| The `onAuthStateChange` branch still fetches roles in a `setTimeout` without awaiting | `loading` is already false by the time it fires, and it only ever *adds* roles — `setRoles` is not called until the data arrives, so a token refresh cannot blank an operator's role mid-session. Sign-in lands on `/`, which is not role-guarded. |
+| The three oldest change-log entries (#40, #39, #38 at the top of this file) have no `---` between them | Pre-existing damage from an earlier merge, not this branch's to repair. Flagged in the PR instead. |
+
+---
+
 ## 2026-11-11 — #40 Playwright E2E: signup → route → request → confirm → status
 branch `routine/issue-40` → `Dev` · closes #40 · no migration
 

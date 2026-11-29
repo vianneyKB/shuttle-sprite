@@ -106,6 +106,30 @@ begin;
   select tests.denied(format('update public.ride_requests set payment_status = ''paid'' where id = %L', :'req1'));
   select tests.denied(format('update public.ride_requests set passengers = 20 where id = %L', :'req1'));
   select tests.denied(format('update public.ride_requests set customer_id = %L where id = %L', :'PAX2', :'req1'));
+  -- #88: the provider reference is the only link between a ride and the money
+  -- in the provider's dashboard. 20260928150000 dropped these two from the
+  -- guard by recreating it without them; the booking guard always had them.
+  select tests.denied(format('update public.ride_requests set payment_ref = ''forged'' where id = %L', :'req1'));
+  select tests.denied(format('update public.ride_requests set payment_provider = ''stripe'' where id = %L', :'req1'));
+rollback;
+
+-- #88  A paid ride is still `awaiting` until an operator confirms it, so the
+-- customer UPDATE policy still applies to it. Clearing the reference there was
+-- the reachable version of the hole: payment_status stays 'paid' with nothing
+-- left to reconcile it against.
+begin;
+  update public.ride_requests
+     set payment_method = 'prepay', payment_status = 'paid',
+         payment_provider = 'paystack', payment_ref = 'ref-88-0000'
+   where notes = 'pax1 ride';
+  set local role authenticated;
+  select set_config('request.jwt.claim.sub', :'PAX1', true);
+  select tests.denied(format('update public.ride_requests set payment_ref = null, payment_provider = null where id = %L', :'req1'));
+  do $$
+  begin
+    assert (select payment_ref from public.ride_requests where notes = 'pax1 ride') = 'ref-88-0000',
+      'the reference on a paid ride survives a passenger write';
+  end $$;
 rollback;
 
 -- A passenger must not reach another passenger's row at all.
@@ -491,6 +515,57 @@ begin;
     assert (select count(*) from public.ride_requests) = 2, 'an admin sees every ride request';
     assert public.has_role('11111111-1111-1111-1111-111111111111', 'operator'),
       'an admin may ask about anyone''s role';
+  end $$;
+rollback;
+
+-- ---------------------------------------------------------
+-- #87  A payment that can never be valid raises 22023, and only that
+--
+-- payment-webhook answers 422 for 22023 and 5xx for anything else, so the
+-- provider stops retrying a bad payment and keeps retrying a blip. If these
+-- stop raising 22023, a real refusal gets retried forever; if something else
+-- starts raising it, a lost payment is silently accepted as rejected.
+-- ---------------------------------------------------------
+begin;
+  -- A prepay ride with a checkout already started, as start_payment leaves it.
+  update public.ride_requests
+     set payment_method = 'prepay', payment_status = 'pending',
+         payment_provider = 'paystack', payment_ref = 'ref-87-0000',
+         total_price = 100, currency = 'ZAR'
+   where notes = 'pax1 ride';
+
+  set local role service_role;
+  do $$
+  declare v_state text; v_paid boolean;
+  begin
+    begin
+      perform public.mark_payment_paid('paystack', 'ref-87-0000', 9999, 'ZAR');
+      assert false, 'a payment short of the fare must be refused';
+    exception when others then v_state := sqlstate;
+    end;
+    assert v_state = '22023', format('a short payment must raise 22023, got %s', v_state);
+
+    begin
+      perform public.mark_payment_paid('paystack', 'no-such-reference');
+      assert false, 'an unknown reference must be refused';
+    exception when others then v_state := sqlstate;
+    end;
+    assert v_state = '22023', format('an unknown reference must raise 22023, got %s', v_state);
+
+    begin
+      perform public.mark_payment_paid('paystack', 'ref-87-0000', 10000, 'USD');
+      assert false, 'a payment in another currency must be refused';
+    exception when others then v_state := sqlstate;
+    end;
+    assert v_state = '22023', format('a currency mismatch must raise 22023, got %s', v_state);
+
+    -- The exact fare settles, and a replay of it is idempotent rather than an error.
+    select already_paid into v_paid
+      from public.mark_payment_paid('paystack', 'ref-87-0000', 10000, 'ZAR');
+    assert v_paid = false, 'the first good webhook settles the ride';
+    select already_paid into v_paid
+      from public.mark_payment_paid('paystack', 'ref-87-0000', 10000, 'ZAR');
+    assert v_paid = true, 'a retried webhook is idempotent, not an error';
   end $$;
 rollback;
 

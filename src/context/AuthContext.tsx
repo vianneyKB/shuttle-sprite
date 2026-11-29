@@ -35,13 +35,18 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       }
     });
 
-    supabase.auth.getSession().then(({ data: { session: existing } }) => {
+    // The roles are awaited, not fired and forgotten: RoleRoute reads `loading`
+    // to decide whether to redirect, and an empty role list is not a pass. The
+    // finally clears it even if the roles query throws, so a failed lookup is a
+    // redirect rather than a page stuck on "Loading…".
+    supabase.auth.getSession().then(async ({ data: { session: existing } }) => {
       setSession(existing);
       setUser(existing?.user ?? null);
-      if (existing?.user) {
-        void fetchRoles(existing.user.id);
+      try {
+        if (existing?.user) await fetchRoles(existing.user.id);
+      } finally {
+        setLoading(false);
       }
-      setLoading(false);
     });
 
     return () => {
