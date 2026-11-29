@@ -20,6 +20,22 @@ branch `routine/issue-88` → `Dev` · closes #88 · migration `20261129143535_r
 |---|---|
 | Two `tests.denied` cases in the existing "a passenger cannot rewrite the money" block | A passenger setting `payment_ref` or `payment_provider` on their own awaiting request is refused, beside the fare and `payment_status` cases that were already there. The comment names the migration that dropped them, so the next person to recreate this function sees why the lines matter. |
 | A `#88` block covering the reachable version | Sets up a *paid* prepay ride — still `awaiting`, so still inside the customer UPDATE policy — and asserts clearing the reference is refused and the stored reference survives. This is the case that made the gap exploitable rather than theoretical, so it gets its own test. |
+
+### Verification
+| Command | Result |
+|---|---|
+| Migration replay + RLS tests, scratch Postgres 16 | `RLS tests passed` — all 25 migrations apply from an empty database |
+| Deleted the new migration and re-ran the database suite | `ERROR: should have been refused but succeeded: update public.ride_requests set payment_ref = 'forged'` — the hole is real, and the tests catch it rather than describing it |
+| `npm run lint` / `typecheck` / `test` / `build` / `check:bundle` | 0 errors (8 pre-existing warnings), clean, 257 passed, clean, within budget |
+
+### Not changed (deliberately)
+| Item | Why |
+|---|---|
+| The amount check in `mark_payment_paid()` | It is what actually stopped this being a free ride: a cheap payment still cannot settle an expensive fare, whatever the reference says. This change restores the second line of defence, not the first. |
+| The customer UPDATE policy still reaches a paid ride | Narrowing it to unpaid rows would be the deeper fix, but the policy is shared with cancelling, and a passenger must keep being able to cancel. The guard is the right layer for a column rule. |
+
+---
+
 ## 2026-11-29 — #87 Tell a lost payment apart from a rejected one
 branch `routine/issue-87` → `Dev` · closes #87 · migration `20261129143050_payment_webhook_retryable_errors.sql`
 
