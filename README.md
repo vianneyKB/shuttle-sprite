@@ -188,6 +188,7 @@ by the platform — do not set them yourself.
 | `npm run typecheck` | TypeScript check (no emit) — the app and the `e2e/` suite |
 | `npm test` | Vitest unit tests |
 | `npm run test:e2e` | Playwright end-to-end journey against a real Supabase |
+| `npm run check:bundle` | Initial-JS budget for the last `npm run build` (CI fails over it) |
 | `npm run preview` | Preview the production build locally |
 | `npm run deploy` | Build and publish `dist/` to the `gh-pages` branch |
 
@@ -221,9 +222,6 @@ needs a Supabase stack and a browser, which is minutes rather than seconds.
 GitHub only offers `workflow_dispatch` for workflows already on the default
 branch, so until `e2e.yml` has reached `main` the journey can only be run
 locally; after that, **Actions → E2E → Run workflow** takes any branch.
-| `npm run check:bundle` | Initial-JS budget for the last `npm run build` (CI fails over it) |
-| `npm run preview` | Preview the production build locally |
-| `npm run deploy` | Build and publish `dist/` to the `gh-pages` branch |
 
 ## Bundle size
 

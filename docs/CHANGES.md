@@ -5,6 +5,40 @@ Full task plan and review: https://claude.ai/artifact/Rcp1nVDs7WbT8Wt2hUFFaz
 
 ---
 
+## 2026-11-29 — #94 Housekeeping: dead public/public, split README table, stale comment, misplaced deps
+branch `routine/issue-94` → `Dev` · closes #94 · no migration
+
+**Why:** four unrelated one-to-three-line corrections, filed and landed together because each is smaller than the overhead of its own branch. Three are documentation that had drifted from the code; one is three files that were being published where nothing reads them, one of which actively contradicted the file it was a copy of.
+
+### Removed
+| Item | Why |
+|---|---|
+| `public/public/{favicon.ico,placeholder.svg,robots.txt}` | `public/` is copied verbatim into `dist/`, so a nested `public/public/` was published at `/shuttle-sprite/public/…`, where nothing links to it. The nested `robots.txt` had *different* rules from the real one, so a crawler that found it got the wrong answer about what is crawlable. Checked for references first — nothing in the source, HTML, sitemap or docs points at them — and confirmed after the build that the real `favicon.ico`, `placeholder.svg` and `robots.txt` still ship and `dist/public/` is gone. |
+
+### Changed
+| Item | Why |
+|---|---|
+| `README.md` — the Scripts table is one table again | Three orphan rows sat after a fenced code block in the middle of the **Tests** section, rendering as a stray one-row table. Two of them (`preview`, `deploy`) duplicated rows already in the Scripts table, so they are deleted; `check:bundle` was the only one carrying information and moves into the Scripts table beside the other verify steps, where someone looking for it will actually find it. |
+| `src/hooks/usePayments.ts` — the `useStartCheckout` comment | It said the provider is chosen "from the `PAYMENT_PROVIDER` secret", which stopped being true at 20261001041100: it is resolved in Postgres from the operator who owns the vehicle or route, and `PAYMENT_PROVIDER` is only the fallback for an operator with no settings row. The README already describes it correctly, so the two disagreed. |
+| `package.json` — `gh-pages` and `@types/leaflet` moved to `devDependencies` | Neither can be imported at runtime: one is the deploy CLI, the other is type definitions erased at compile time. No effect on bundle size — nothing imports them — but a production install was pulling `gh-pages` and its dependency tree for nothing, and the dependency split stopped carrying any meaning. |
+
+### Verification
+| Command | Result |
+|---|---|
+| `npm run lint` | 0 errors, 8 pre-existing shadcn warnings |
+| `npm run typecheck` | clean — `@types/leaflet` is still resolved from `devDependencies` |
+| `npm test` | 257 passed |
+| `npm run build` | clean; `dist/` still contains `favicon.ico`, `placeholder.svg`, `robots.txt` and `sitemap.xml`, and no longer contains `public/` |
+| `npm run check:bundle` | within the 200 kB budget |
+| `git diff package-lock.json` | only the two moved entries plus `"dev": true` markers on the `gh-pages` tree — no version changes |
+
+### Not changed (deliberately)
+| Item | Why |
+|---|---|
+| The `shuttle-sprite.lovable.app` host in `robots.txt`, `sitemap.xml` and `PageSeo` | That is #92, and it needs an owner decision about which domain is actually the public one. Deleting a duplicate file is not the same as settling that. |
+
+---
+
 ## 2026-11-11 — #40 Playwright E2E: signup → route → request → confirm → status
 branch `routine/issue-40` → `Dev` · closes #40 · no migration
 

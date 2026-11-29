@@ -20,7 +20,9 @@ export type CheckoutSession = { url: string; reference: string; provider: string
  *
  * The body says *what* is being paid for, never how much: create-checkout-session
  * verifies the caller owns the row and reads the amount from the database. The
- * provider is chosen server-side from the PAYMENT_PROVIDER secret and echoed back.
+ * provider is resolved in Postgres from the operator who owns the vehicle or
+ * route (operator_settings.payment_provider) and echoed back; PAYMENT_PROVIDER
+ * is only the fallback for an operator with no settings row.
  */
 export const useStartCheckout = () =>
   useMutation({
