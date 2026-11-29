@@ -518,4 +518,55 @@ begin;
   end $$;
 rollback;
 
+-- ---------------------------------------------------------
+-- #87  A payment that can never be valid raises 22023, and only that
+--
+-- payment-webhook answers 422 for 22023 and 5xx for anything else, so the
+-- provider stops retrying a bad payment and keeps retrying a blip. If these
+-- stop raising 22023, a real refusal gets retried forever; if something else
+-- starts raising it, a lost payment is silently accepted as rejected.
+-- ---------------------------------------------------------
+begin;
+  -- A prepay ride with a checkout already started, as start_payment leaves it.
+  update public.ride_requests
+     set payment_method = 'prepay', payment_status = 'pending',
+         payment_provider = 'paystack', payment_ref = 'ref-87-0000',
+         total_price = 100, currency = 'ZAR'
+   where notes = 'pax1 ride';
+
+  set local role service_role;
+  do $$
+  declare v_state text; v_paid boolean;
+  begin
+    begin
+      perform public.mark_payment_paid('paystack', 'ref-87-0000', 9999, 'ZAR');
+      assert false, 'a payment short of the fare must be refused';
+    exception when others then v_state := sqlstate;
+    end;
+    assert v_state = '22023', format('a short payment must raise 22023, got %s', v_state);
+
+    begin
+      perform public.mark_payment_paid('paystack', 'no-such-reference');
+      assert false, 'an unknown reference must be refused';
+    exception when others then v_state := sqlstate;
+    end;
+    assert v_state = '22023', format('an unknown reference must raise 22023, got %s', v_state);
+
+    begin
+      perform public.mark_payment_paid('paystack', 'ref-87-0000', 10000, 'USD');
+      assert false, 'a payment in another currency must be refused';
+    exception when others then v_state := sqlstate;
+    end;
+    assert v_state = '22023', format('a currency mismatch must raise 22023, got %s', v_state);
+
+    -- The exact fare settles, and a replay of it is idempotent rather than an error.
+    select already_paid into v_paid
+      from public.mark_payment_paid('paystack', 'ref-87-0000', 10000, 'ZAR');
+    assert v_paid = false, 'the first good webhook settles the ride';
+    select already_paid into v_paid
+      from public.mark_payment_paid('paystack', 'ref-87-0000', 10000, 'ZAR');
+    assert v_paid = true, 'a retried webhook is idempotent, not an error';
+  end $$;
+rollback;
+
 \echo 'RLS tests passed'

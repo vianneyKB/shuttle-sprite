@@ -17,7 +17,7 @@
  */
 
 import { createClient } from "jsr:@supabase/supabase-js@2";
-import { fail, json, messageOf } from "../_shared/http.ts";
+import { fail, json, messageOf, settleFailureStatus } from "../_shared/http.ts";
 import {
   DEFAULT_PROVIDER,
   getProvider,
@@ -89,10 +89,13 @@ Deno.serve(async (req: Request) => {
     console.error("could not settle payment", {
       provider: provider.name,
       reference: event.reference,
+      code: error.code,
       error: error.message,
     });
-    // 4xx: retrying will not help — the amount or the reference is wrong.
-    return fail(error.message, 422);
+    // 422 only for a payment that can never be valid; anything else (a
+    // timeout, a dropped connection) must be a 5xx so the provider retries
+    // rather than dropping a charge that has already been taken.
+    return fail(error.message, settleFailureStatus(error.code));
   }
 
   const settled = (Array.isArray(data) ? data[0] : data) as
