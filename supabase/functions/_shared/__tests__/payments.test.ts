@@ -8,6 +8,7 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 
+import { SETTLE_REJECTED, settleFailureStatus } from "../http.ts";
 import { currencyDecimals, fromMinorUnits, toMinorUnits } from "../money.ts";
 import { DEFAULT_PROVIDER, getProvider, providerFromHeaders } from "../providers/index.ts";
 import { buildInitializeBody, paystack } from "../providers/paystack.ts";
@@ -497,5 +498,27 @@ describe("stripe webhook events", () => {
     expect(() => stripe.parseEvent(session({ client_reference_id: null, metadata: {} }))).toThrow(
       /no reference/,
     );
+  });
+});
+
+describe("settle failure status", () => {
+  it("answers 422 only for a payment that can never be valid", () => {
+    expect(settleFailureStatus(SETTLE_REJECTED)).toBe(422);
+  });
+
+  it("answers 5xx for anything else, so the provider retries a blip", () => {
+    // A charge answered 4xx is never retried, so a timeout answered 4xx is a
+    // payment taken from the passenger and never recorded.
+    expect(settleFailureStatus("57014")).toBe(500); // statement timeout
+    expect(settleFailureStatus("08006")).toBe(500); // connection failure
+    expect(settleFailureStatus("23505")).toBe(500); // unique violation
+    expect(settleFailureStatus(undefined)).toBe(500);
+    expect(settleFailureStatus(null)).toBe(500);
+    expect(settleFailureStatus("")).toBe(500);
+  });
+
+  it("uses the SQLSTATE the migration raises", () => {
+    // Guards the pair: migration 20261129143050 raises this code.
+    expect(SETTLE_REJECTED).toBe("22023");
   });
 });
