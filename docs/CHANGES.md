@@ -5,6 +5,44 @@ Full task plan and review: https://claude.ai/artifact/Rcp1nVDs7WbT8Wt2hUFFaz
 
 ---
 
+## 2026-11-30 — #89 Admins cannot update bookings or ride requests, though dispatch_ride_request says they can
+branch `routine/issue-89` → `Dev` · closes #89 · migration `20261130041605_admin_write_bookings_ride_requests.sql`
+
+**Why:** five places in the schema disagreed about whether an admin may intervene on another operator's work, and the four that said yes were the unreachable ones. `dispatch_ride_request()` (20260928150000) has three explicit admin branches — act without the `operator` role, take a request another operator holds, assign a vehicle from another operator's fleet. Both customer guard triggers (20260906135126, carried forward to 20261129143535) `return new` early for an admin, so the column freeze deliberately does not apply to one. #32's header (20260930041122) tells an admin to close an unpaid prepay row by cancelling it. But `bookings_update` and `ride_requests_update` (20260917120000) never gained an admin branch — 20261109040509 added one only to the *read* policies — and `dispatch_ride_request()` is SECURITY INVOKER, so its writes have to satisfy them. Reproduced against a replayed schema: an admin who does not also hold `operator` passes every check inside the RPC and then fails, and the failure is worse than the issue predicted. `select … for update` is also filtered by the UPDATE policy's `using`, so the lookup finds nothing and the RPC raises `Ride request % not found` rather than an RLS error — an admin is told the ride does not exist. A raw `update public.bookings` as an admin does not even raise: it reports 0 rows and silently changes nothing. Resolved in favour of the four: an admin can intervene, because that is what the RPC and both guards were written to do.
+
+### Added
+| Item | Why |
+|---|---|
+| `supabase/migrations/20261130041605_admin_write_bookings_ride_requests.sql` — `or public.has_role((select auth.uid()), 'admin')` in the `using` and `with check` of `bookings_update` and `ride_requests_update` | The one change that makes the three admin branches in `dispatch_ride_request()` and the two guard exemptions reachable. Both policies are recreated whole with the branch in the same position the read policies put it, so the end state is readable in one file; everything else is unchanged from 20260917120000. |
+| `supabase/tests/20_rls.sql` — a `#89` block for the ride request | As `:'ADMIN'` (who holds `admin` and not `operator`, which is the account that used to fail): confirm another operator's awaiting request through the RPC, then correct its fare, and assert the audit row in `ride_request_fare_adjustments` is written against the admin. Without the migration this block fails on `Ride request % not found`. |
+| `supabase/tests/20_rls.sql` — a `#89` block for the booking | A passenger books `VEHICLE_A`, then `OP_B` — who owns neither the vehicle nor the booking — updates 0 rows, and the admin updates 1 and the new status sticks. Both directions, because a policy that is too wide fails the same test file as one that is too narrow. Without the migration the admin's update is the 0-row case. |
+| `supabase/tests/20_rls.sql` — a `#32`-still-holds block | #89 widens *who* may write, not *what* may be written. An admin is still refused `completed` on an unpaid prepay ride by `settle_payment_on_complete()`, and cancelling it is still the way out, exactly as #32's header says. This is the assertion that stops a later reading of #89 as "admins are exempt". |
+
+### Changed
+| Item | Why |
+|---|---|
+| Nothing outside those two files | The admin UI is read-only today, so no hook or screen depended on the broken write path and none needs to change to use the fixed one. No new table, column or function, so `src/integrations/supabase/types.ts` is untouched. |
+
+### Verification
+| Command | Result |
+|---|---|
+| `bash scripts/test-db.sh` against a local postgres:16 | migrations replay from nothing; RLS tests passed |
+| the same run with the new migration removed | fails at the first `#89` block with `ERROR: Ride request … not found`, and the admin's booking update reports 0 rows — so the tests do catch the bug they were written for |
+| `npm run lint` | 0 errors, 8 pre-existing shadcn warnings |
+| `npm run typecheck` | clean |
+| `npm test` | 262 passed |
+| `npm run build` | clean |
+
+### Not changed (deliberately)
+| Item | Why |
+|---|---|
+| The three admin branches in `dispatch_ride_request()` | The issue offered deleting them as the other half of the decision. Four places already promise admin intervention and only one refused it, so the refusal is the outlier; deleting the branches would also have meant correcting #32's header, which is accurate as written under this reading. |
+| `settle_payment_on_complete()`'s lack of an admin exemption | Deliberate since #32 and still correct: the money either arrived or it did not. Now covered by a test rather than only by a comment. |
+| `service_role` | Unchanged. It bypasses RLS entirely and was never part of this gap. |
+| The interleaved `#94` / `#88` entries below this one | Lines 8–44 of this file are spliced: `#94`'s heading is followed by one of its own rows and then `#88`'s heading with no `---` between them, `#88`'s `### Changed` table holds `#94`'s three rows, and a `#88` row sits *after* the `---` that closes the entry. Pre-existing on `Dev` and not this branch's doing — repairing it means deciding which rows belong where, which is its own change, not a footnote to an RLS fix. |
+
+---
+
 ## 2026-11-29 — #94 Housekeeping: dead public/public, split README table, stale comment, misplaced deps
 branch `routine/issue-94` → `Dev` · closes #94 · no migration
 
