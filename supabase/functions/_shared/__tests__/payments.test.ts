@@ -8,7 +8,7 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 
-import { SETTLE_REJECTED, settleFailureStatus } from "../http.ts";
+import { SETTLE_REJECTED, settleFailureStatus, settleOutcome } from "../http.ts";
 import { currencyDecimals, fromMinorUnits, toMinorUnits } from "../money.ts";
 import { DEFAULT_PROVIDER, getProvider, providerFromHeaders } from "../providers/index.ts";
 import { buildInitializeBody, paystack } from "../providers/paystack.ts";
@@ -520,5 +520,48 @@ describe("settle failure status", () => {
   it("uses the SQLSTATE the migration raises", () => {
     // Guards the pair: migration 20261129143050 raises this code.
     expect(SETTLE_REJECTED).toBe("22023");
+  });
+});
+
+describe("settle outcome", () => {
+  it("calls a fresh settlement what it is", () => {
+    expect(
+      settleOutcome({ target_type: "ride_request", target_id: "r1", already_paid: false, duplicate: false }),
+    ).toBe("settled");
+  });
+
+  it("calls a provider retry of the same reference a replay", () => {
+    expect(
+      settleOutcome({ target_type: "booking", target_id: "b1", already_paid: true, duplicate: false }),
+    ).toBe("replay");
+  });
+
+  it("calls a second charge against an already paid fare a duplicate", () => {
+    // The #91 case: the passenger paid an abandoned checkout after a newer one
+    // had already settled the ride. already_paid is true for *both* this and a
+    // replay, so reading already_paid first is how a double charge used to be
+    // logged as a routine retry and answered 200 with nobody told.
+    expect(
+      settleOutcome({ target_type: "ride_request", target_id: "r1", already_paid: true, duplicate: true }),
+    ).toBe("duplicate");
+  });
+
+  it("does not invent a duplicate from a missing or malformed row", () => {
+    // The RPC did not raise, so the money landed. Paging an operator because a
+    // field was absent is worse than treating it as the ordinary case.
+    expect(settleOutcome(undefined)).toBe("settled");
+    expect(settleOutcome(null)).toBe("settled");
+    expect(settleOutcome({})).toBe("settled");
+  });
+
+  it("uses the vocabulary payment_events records", () => {
+    // Guards the pair: migration 20261201041703 constrains
+    // payment_events.outcome to exactly these three values, and the ledger and
+    // the function logs have to describe one charge the same way.
+    expect([
+      settleOutcome({ already_paid: false, duplicate: false }),
+      settleOutcome({ already_paid: true, duplicate: false }),
+      settleOutcome({ already_paid: true, duplicate: true }),
+    ]).toEqual(["settled", "replay", "duplicate"]);
   });
 });

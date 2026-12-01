@@ -14,10 +14,22 @@
  *
  * A verified charge flips payment_status to 'paid' via mark_payment_paid(),
  * which re-checks the amount against the row and is idempotent on retries.
+ * That RPC also writes the charge to payment_events, and tells us whether it
+ * was a retry of a reference we have already acted on or a *second* charge
+ * against a fare already paid under another reference. The second case is a
+ * passenger charged twice: nothing the provider can fix by retrying, so it is
+ * still a 200, but it is logged at error level for somebody to refund. (#91)
  */
 
 import { createClient } from "jsr:@supabase/supabase-js@2";
-import { fail, json, messageOf, settleFailureStatus } from "../_shared/http.ts";
+import {
+  fail,
+  json,
+  messageOf,
+  type SettledPayment,
+  settleFailureStatus,
+  settleOutcome,
+} from "../_shared/http.ts";
 import {
   DEFAULT_PROVIDER,
   getProvider,
@@ -98,10 +110,25 @@ Deno.serve(async (req: Request) => {
     return fail(error.message, settleFailureStatus(error.code));
   }
 
-  const settled = (Array.isArray(data) ? data[0] : data) as
-    | { target_type: string; target_id: string; already_paid: boolean }
-    | undefined;
+  const settled = (Array.isArray(data) ? data[0] : data) as SettledPayment | undefined;
+  const outcome = settleOutcome(settled);
+  const record = {
+    provider: provider.name,
+    reference: event.reference,
+    outcome,
+    settled,
+  };
 
-  console.log("payment settled", { provider: provider.name, reference: event.reference, settled });
-  return json({ ok: true, ...settled });
+  if (outcome === "duplicate") {
+    // Alert on this. The fare is paid and payment_events now holds both
+    // charges, but only a refund puts it right, and nothing else in the
+    // system is going to notice.
+    console.error("duplicate payment: a second charge settled against an already paid fare", record);
+  } else {
+    console.log("payment settled", record);
+  }
+
+  // 200 either way: the charge is verified and recorded, and a retry cannot
+  // undo a double charge.
+  return json({ ok: true, outcome, ...settled });
 });
