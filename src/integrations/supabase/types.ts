@@ -216,6 +216,42 @@ export type Database = {
         }
         Relationships: []
       }
+      payment_events: {
+        Row: {
+          amount_minor: number | null
+          currency: string | null
+          id: string
+          outcome: string
+          provider: string
+          received_at: string
+          reference: string
+          target_id: string | null
+          target_type: string | null
+        }
+        Insert: {
+          amount_minor?: number | null
+          currency?: string | null
+          id?: string
+          outcome: string
+          provider: string
+          received_at?: string
+          reference: string
+          target_id?: string | null
+          target_type?: string | null
+        }
+        Update: {
+          amount_minor?: number | null
+          currency?: string | null
+          id?: string
+          outcome?: string
+          provider?: string
+          received_at?: string
+          reference?: string
+          target_id?: string | null
+          target_type?: string | null
+        }
+        Relationships: []
+      }
       profiles: {
         Row: {
           avatar_url: string | null
@@ -776,6 +812,7 @@ export type Database = {
           target_type: string
           target_id: string
           already_paid: boolean
+          duplicate: boolean
         }[]
       }
     }
