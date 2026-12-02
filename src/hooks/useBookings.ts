@@ -1,8 +1,9 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/context/AuthContext";
 import type { Booking, BookingStatus, BookingStop, PaymentMethod, PriceBreakdown } from "@/types";
 import { DEFAULT_CURRENCY } from "@/lib/money";
+import { pageRange, takePage, type PageResult } from "@/lib/paging";
 
 export type DbBooking = {
   id: string;
@@ -153,22 +154,36 @@ export const useOperatorBookings = () => {
 };
 
 /**
- * Every booking on the platform, newest first. `bookings_select` returns rows
- * beyond your own and your own fleet's only to an admin, so this is empty for
- * anyone else even if the query runs.
+ * One page of every booking on the platform, newest first. `bookings_select`
+ * returns rows beyond your own and your own fleet's only to an admin, so this
+ * is empty for anyone else even if the query runs.
+ *
+ * Paged because this screen downloaded every booking ever made plus every stop
+ * attached to them, and handed the operator id behind each one to a single
+ * `profiles?id=in.(…)` query string — see `@/lib/paging`. The sentinel row is
+ * dropped before the stops are fetched, so a page turn never pulls stops for a
+ * booking it is not going to show.
  */
-export const useAllBookings = () => {
+export const useAllBookings = (page = 0) => {
   const { user, isAdmin } = useAuth();
   return useQuery({
-    queryKey: ["bookings", "all"],
+    queryKey: ["bookings", "all", page],
     enabled: !!user && isAdmin,
-    queryFn: async (): Promise<Booking[]> => {
+    // Keep the current page on screen while the next one loads.
+    placeholderData: keepPreviousData,
+    queryFn: async (): Promise<PageResult<Booking>> => {
+      const { from, to } = pageRange(page);
       const { data, error } = await supabase
         .from("bookings")
         .select("*")
-        .order("created_at", { ascending: false });
+        .order("created_at", { ascending: false })
+        // created_at alone is not unique; without a tiebreak two rows sharing
+        // it could swap places between page turns and leave one unreachable.
+        .order("id", { ascending: false })
+        .range(from, to);
       if (error) throw error;
-      return fetchBookingsWithStops((data ?? []) as DbBooking[]);
+      const dbPage = takePage((data ?? []) as DbBooking[], page);
+      return { ...dbPage, rows: await fetchBookingsWithStops(dbPage.rows) };
     },
   });
 };

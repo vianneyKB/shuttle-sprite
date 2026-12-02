@@ -5,6 +5,48 @@ Full task plan and review: https://claude.ai/artifact/Rcp1nVDs7WbT8Wt2hUFFaz
 
 ---
 
+## 2026-12-02 — #90 Page the admin tables so the name lookup stops outgrowing its URL
+branch `routine/issue-90` → `Dev` · closes #90 · no migration
+
+**Why:** `useAllRideRequests` and `useAllBookings` both did `select("*")` with an `order` and no bound, and the two admin tables then collected the customer and operator id off every row they were handed and passed all of them to `useProfileSummaries`, which issues one `.in("id", ids)`. A PostgREST `.in()` lives in the **query string**, and a uuid costs 37 characters there, so at roughly 220 distinct accounts that request line passes the 8 kB limit Kong and Nginx allow by default: the names query fails and every Passenger and Operator cell falls back to `Account 1a2b3c4d` through `accountLabel`. Nothing about that symptom points at its cause. The bookings table had a second, slower version of the same problem — it downloaded every booking ever made *plus* every stop attached to them through `fetchBookingsWithStops`, and rendered the lot in one table. Capping a page at 50 rows caps the id list at 100 ids (≈ 3.8 kB of query string) and the download with it, so both go away together. A pager rather than "load more" on purpose: accumulating pages would grow that id list again, which is the whole thing paging exists here to respect.
+
+### Added
+| Item | Why |
+|---|---|
+| `src/lib/paging.ts` — `ADMIN_PAGE_SIZE`, `PageResult<T>`, `pageRange`, `takePage`, `emptyPage`, `pageRangeLabel` | The arithmetic is shared by two hooks and two components and is the part worth testing, so it sits in `lib/` rather than being written twice. `pageRange` asks PostgREST for one row *more* than the page shows; `takePage` trims that sentinel off and reports whether it was there. That is what tells the pager a next page exists without a `count: "exact"` query, which would scan the whole table on every page turn. |
+| `src/lib/__tests__/paging.test.ts` — 12 tests | The off-by-one is where this would break: that `.range(from, to)` is inclusive and so spans `pageSize + 1` rows, that an exactly-full last page reports `hasMore: false` while a full page with a sentinel reports `true`, that `pageRangeLabel` ends a short last page where the rows really end rather than where the page could have, and that a negative or `NaN` page clamps to 0 instead of asking for a negative range. |
+| `src/components/admin/TablePager.tsx` | Previous / next plus the range it is showing, shared by both tables so they page identically. Buttons rather than the shadcn `pagination` primitives, which render `<a>` with no `href` and so cannot carry the disabled state the ends of the list need. |
+| A tiebreak `.order("id", { ascending: false })` on both admin queries | `created_at` is not unique. Two rows sharing it can come back in either order, and with a `range` that means one of them can swap across a page boundary between turns and never be seen. |
+
+### Changed
+| Item | Why |
+|---|---|
+| `useAllRideRequests(page = 0)` returns `PageResult<RideRequest>` | `.range(from, to)` from `pageRange`, and the page is part of the query key. The `["ride_requests"]` prefix that the Realtime subscription invalidates still covers every page of it, so a live change still refreshes the page being looked at. |
+| `useAllBookings(page = 0)` returns `PageResult<Booking>` | Same shape. The sentinel row is dropped *before* `fetchBookingsWithStops` runs, so a page turn never fetches stops for a booking it is not going to show. |
+| Both hooks set `placeholderData: keepPreviousData` | Without it, every page turn unmounts the table for a spinner and the screen jumps. With it the current rows stay put and the pager disables itself while the next page is in flight, via `isPlaceholderData`. |
+| `AllRideRequests` / `AllBookings` hold a `page` in state and render `TablePager` | The pager shows whenever there is a page after this one or a page before it, so a page that has emptied out since it was loaded is not a dead end. |
+| Both headers say "newest first, 50 to a page" instead of a `(N)` count | The count was the length of the array, so once the table is paged it would have read `(50)` for ever. The pager carries `Showing 51–100`, which is the honest version, and neither query asks for a total — an exact count is a full scan and nothing on the screen needs one. |
+| The card border moved outside the scroll container in both tables | The pager has to sit inside the card but outside the horizontal scroll, otherwise it slides away from Previous on a wide table. `overflow-x-auto` is now on an inner div wrapping only the `<Table>`. |
+
+### Verification
+| Command | Result |
+|---|---|
+| `npm run lint` | 0 errors, 8 pre-existing shadcn warnings |
+| `npm run typecheck` | clean |
+| `npm test` | 274 passed (262 before this branch) |
+| `npm run build` | clean |
+| `npm run check:bundle` | gzip 168.64 kB of a 200 kB budget — OK |
+
+### Not changed (deliberately)
+| Item | Why |
+|---|---|
+| `useMyBookings`, `useOperatorBookings`, `useMyRideRequests`, `useOperatorRideRequests` | All still unbounded, but none of them feeds `useProfileSummaries`, which is the failure this issue is about, and all four are scoped by RLS to one person's or one fleet's rows. `useOperatorBookings` is the one that will want this next; it is not this issue. |
+| `useVehicles()` in `AllBookings` | Still loads the whole fleet to resolve each booking's operator. Paging it would mean a vehicle on this page of bookings might not be in this page of vehicles, which needs a join rather than a bound. Out of scope. |
+| `mapBooking` rescanning the whole stops array per booking | That is #93. Paging caps the array at one page's worth, which makes it cheaper, not correct. |
+| No `count: "exact"` anywhere | A total would let the pager say "page 3 of 9", and it costs a full table scan on every page turn to get it. The sentinel row answers the only question the pager actually asks. |
+
+---
+
 ## 2026-11-29 — #94 Housekeeping: dead public/public, split README table, stale comment, misplaced deps
 branch `routine/issue-94` → `Dev` · closes #94 · no migration
 
