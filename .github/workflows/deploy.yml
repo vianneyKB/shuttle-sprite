@@ -47,6 +47,10 @@ jobs:
         env:
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.VITE_SUPABASE_PUBLISHABLE_KEY }}
+          # Canonical / Open Graph host. Unset is fine on GitHub Pages — the
+          # app then uses the origin it is served from; set the repository
+          # variable only when the site moves to its own domain.
+          VITE_SITE_URL: ${{ vars.VITE_SITE_URL }}
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
