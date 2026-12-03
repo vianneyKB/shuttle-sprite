@@ -1,17 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- Hosts must match DEFAULT_SITE_URL in src/lib/siteUrl.ts; a test checks it. -->
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
-    <loc>https://shuttle-sprite.lovable.app/</loc>
+    <loc>https://vianneykb.github.io/shuttle-sprite/</loc>
     <changefreq>weekly</changefreq>
     <priority>1.0</priority>
   </url>
   <url>
-    <loc>https://shuttle-sprite.lovable.app/auth</loc>
+    <loc>https://vianneykb.github.io/shuttle-sprite/auth</loc>
     <changefreq>monthly</changefreq>
     <priority>0.5</priority>
   </url>
   <url>
-    <loc>https://shuttle-sprite.lovable.app/operator</loc>
+    <loc>https://vianneykb.github.io/shuttle-sprite/operator</loc>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>

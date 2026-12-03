@@ -44,6 +44,7 @@ Apply **all** SQL migrations in `supabase/migrations/` to your Supabase project 
 | `VITE_SUPABASE_PUBLISHABLE_KEY` | Supabase anon key |
 | `VITE_NOMINATIM_EMAIL` | Optional. Contact address sent with each reverse-geocode lookup, as the [Nominatim usage policy](https://operations.osmfoundation.org/policies/nominatim/) asks |
 | `VITE_NOMINATIM_URL` | Optional. Own Nominatim reverse endpoint; defaults to `https://nominatim.openstreetmap.org/reverse` |
+| `VITE_SITE_URL` | Optional. Public origin the canonical / Open Graph URLs are built from, base path included. Unset uses the origin the page is served from; see **Canonical URLs** under Deploy |
 | `VITE_SENTRY_DSN` | Optional. Sentry DSN for crash reporting. Unset (the default) means nothing is reported and no requests are made |
 | `VITE_SENTRY_ENVIRONMENT` | Optional. Label on reported events; defaults to the Vite mode |
 | `VITE_SENTRY_RELEASE` | Optional. Version reported events are tagged with, e.g. the commit sha |
@@ -254,6 +255,7 @@ The production build is configured to be served from a subpath. Key pieces:
 - **Base path** — `vite.config.ts` sets `base: '/shuttle-sprite/'` for production builds and `base: '/'` for local dev. If your repo/site name differs, update this value (and the redirect URL below) to match.
 - **SPA deep-link fix** — GitHub Pages has no server-side routing, so `public/404.html` stores the requested URL in `sessionStorage.redirect` and bounces to `/shuttle-sprite/`. On load, `src/main.tsx` restores that URL with `history.replaceState`, so deep links (e.g. `/operator`) work on refresh.
 - **Environment variables** — GitHub Pages serves static files only, so `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` must be present at **build time** (in your local `.env` or as CI secrets). They are inlined into the bundle during `npm run build`.
+- **Canonical URLs** — `PageSeo` builds each page's canonical and `og:url` from `VITE_SITE_URL`, or, when that is unset, from the origin the page is served from plus the Vite base path. So a Pages deploy canonicalises to itself with nothing configured; set the `VITE_SITE_URL` repository *variable* only once the site has its own domain. `index.html`, `public/sitemap.xml` and `public/robots.txt` are static — the bundler never rewrites them — so their host is written in directly and must match `DEFAULT_SITE_URL` in `src/lib/siteUrl.ts`. `src/lib/__tests__/siteUrl.test.ts` fails if the four ever disagree, so a domain change means editing that constant and those three files together.
 
 To publish:
 
