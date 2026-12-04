@@ -41,6 +41,22 @@ export type DbStop = {
   notes: string | null;
 };
 
+/**
+ * Group every stop by the booking it belongs to, so each booking is handed its
+ * own array instead of `mapBooking` filtering the whole set once per booking —
+ * one pass over the stops rather than bookings × stops comparisons.
+ */
+export const groupStopsByBooking = (stops: DbStop[]): Map<string, DbStop[]> => {
+  const byBooking = new Map<string, DbStop[]>();
+  for (const s of stops) {
+    const existing = byBooking.get(s.booking_id);
+    if (existing) existing.push(s);
+    else byBooking.set(s.booking_id, [s]);
+  }
+  return byBooking;
+};
+
+/** `stops` must be only this booking's stops — see `groupStopsByBooking`. */
 export const mapBooking = (b: DbBooking, stops: DbStop[]): Booking => ({
   id: b.id,
   vehicleId: b.vehicle_id,
@@ -49,7 +65,7 @@ export const mapBooking = (b: DbBooking, stops: DbStop[]): Booking => ({
   customerPhone: b.customer_phone,
   passengers: b.passengers,
   stops: stops
-    .filter((s) => s.booking_id === b.id)
+    .slice()
     .sort((a, c) => a.stop_order - c.stop_order)
     .map((s) => ({
       id: s.id,
@@ -108,7 +124,8 @@ const fetchBookingsWithStops = async (bookings: DbBooking[]): Promise<Booking[]>
     .select("*")
     .in("booking_id", ids);
   if (error) throw error;
-  return bookings.map((b) => mapBooking(b, (stops ?? []) as DbStop[]));
+  const byBooking = groupStopsByBooking((stops ?? []) as DbStop[]);
+  return bookings.map((b) => mapBooking(b, byBooking.get(b.id) ?? []));
 };
 
 export const useMyBookings = () => {

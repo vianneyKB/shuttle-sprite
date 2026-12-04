@@ -5,6 +5,45 @@ Full task plan and review: https://claude.ai/artifact/Rcp1nVDs7WbT8Wt2hUFFaz
 
 ---
 
+## 2026-12-04 — #93 mapBooking rescans the whole stops array once per booking
+branch `routine/issue-93` → `Dev` · closes #93 · no migration
+
+**Why:** `fetchBookingsWithStops` fetches every booking's stops in one query — correctly, no query per row — and then handed that whole array to `mapBooking` for each booking, which filtered it down with `stops.filter((s) => s.booking_id === b.id)`. That is bookings × stops comparisons on the main thread before the first row renders: with the 1,000 bookings and 4,000 stops an admin screen can reach, four million of them. Harmless at today's volume, which is why this was filed as a nice-to-have, but it is the kind of cost that only shows up once there is real data in the database and then shows up as a pause on the busiest screen. Grouping the stops once — a single pass building a `Map` keyed by `booking_id` — makes it bookings + stops instead, and the `.filter` disappears from the mapper.
+
+### Added
+| Item | Why |
+|---|---|
+| `groupStopsByBooking(stops)` in `src/hooks/useBookings.ts` | One pass over the stops returning `Map<string, DbStop[]>`. Exported rather than kept local because the guarantee it carries — a booking is only ever handed its own stops — is the one the deleted `.filter` used to carry, and that belongs in a test. Absent key rather than an empty array for a booking with no stops; the caller's `?? []` covers it. |
+| 4 tests in `src/hooks/__tests__/mappers.test.ts` | Three on the helper: each booking gets only its own stops, a booking with no stops has no entry, an empty input gives an empty map. One on the mapper: `mapBooking` over a grouped map still drops another booking's stop, which is the old `.filter` test rewritten against the new arrangement so the guarantee stays pinned rather than being quietly dropped with the line that enforced it. |
+
+### Changed
+| Item | Why |
+|---|---|
+| `fetchBookingsWithStops` groups once, then passes `byBooking.get(b.id) ?? []` | Two lines. Same single query, same result; the work is now linear in the number of stops instead of quadratic in bookings × stops. |
+| `mapBooking` — `.filter(...)` dropped, `.sort(...)` now runs on `stops.slice()` | The filter is redundant once the caller passes a per-booking array. It was also what made the sort safe: `filter` returns a fresh array, so sorting it in place touched nothing the caller held. Sorting the grouped array directly would reorder the map's own array, so `.slice()` restores that. A test asserts the caller's array comes back untouched, because nothing else would catch it. |
+| `mapBooking`'s doc comment says `stops` must be only this booking's | The signature cannot say it, and the old one silently tolerated the whole set. Anyone calling it directly now reads the precondition first. |
+
+### Verification
+| Command | Result |
+|---|---|
+| `npm ci --legacy-peer-deps` | clean |
+| `npm run lint` | 0 errors, 8 pre-existing shadcn warnings |
+| `npm run typecheck` | clean — app and `e2e/` |
+| `npm test` | 266 passed (262 on `Dev` before this branch) |
+| `npm run build` | clean |
+| `npm run check:bundle` | gzip 168.63 kB of a 200 kB budget — OK |
+| Reverted `useBookings.ts` only and re-ran the suite | 3 failed, 263 passed — the three `groupStopsByBooking` tests cannot resolve the helper, so they track the new arrangement rather than restating it. The mutation test passes against the old code, as it should: the `.filter` it replaces made the sort safe, and `.slice()` is what keeps it safe now. |
+
+### Not changed (deliberately)
+| Item | Why |
+|---|---|
+| `mapRoute` / `fetchRoutesWithStops` in `src/hooks/useRoutes.ts` | Identical pattern, identical cost — `stops.filter((s) => s.route_id === r.id)` once per route. #93 names `mapBooking` only, so it is left alone here rather than widened into a two-mapper change; it wants its own issue. |
+| Paging the admin queries | That is #90, which has an open PR. The issue notes #90 may make this unnecessary; it does not — paging bounds the array, grouping removes the quadratic term, and #90 does not touch `fetchBookingsWithStops`. They are independent and compose. |
+| The `#94` / `#88` change-log splice this commit also repairs | Explained in the pull request: the repair already exists on `main` (PR #101) and was never carried back to `Dev`, so this takes `docs/CHANGES.md` from `main` before adding the entry above rather than appending on top of a broken file. No text is reconstructed — it is `main`'s reviewed version verbatim. |
+| The older `#40` / `#39` / `#38` and `#36` / `#35` splices, further down the file | Same damage, older merges, and repairing them means deciding which table rows belong to which issue from the content alone. That is a reconstruction, not a file take, and it needs an issue of its own. |
+
+---
+
 ## 2026-11-29 — #94 Housekeeping: dead public/public, split README table, stale comment, misplaced deps
 branch `routine/issue-94` → `Dev` · closes #94 · no migration
 
@@ -14,10 +53,6 @@ branch `routine/issue-94` → `Dev` · closes #94 · no migration
 | Item | Why |
 |---|---|
 | `public/public/{favicon.ico,placeholder.svg,robots.txt}` | `public/` is copied verbatim into `dist/`, so a nested `public/public/` was published at `/shuttle-sprite/public/…`, where nothing links to it. The nested `robots.txt` had *different* rules from the real one, so a crawler that found it got the wrong answer about what is crawlable. Checked for references first — nothing in the source, HTML, sitemap or docs points at them — and confirmed after the build that the real `favicon.ico`, `placeholder.svg` and `robots.txt` still ship and `dist/public/` is gone. |
-## 2026-11-29 — #88 Put payment_provider / payment_ref back in the ride request guard
-branch `routine/issue-88` → `Dev` · closes #88 · migration `20261129143535_restore_ride_request_payment_ref_guard.sql`
-
-**Why:** 20260924041653 added both columns to `ride_requests_guard_customer_update()` on purpose and said why — "a customer who could point payment_ref at somebody else's paid transaction would get the same result for free". 20260928150000 then recreated the same function to add the fare columns and did not carry those two forward. `create or replace` does not merge bodies, so the later definition won and the guard has been missing them ever since, while the booking guard from that same 2026-09-24 migration still has them. Two tables, the same rule, enforced differently. What it allowed in practice: `ride_requests_update` lets a customer write to their own row while the *ride* status is `awaiting`, and a prepay ride stays `awaiting` until an operator confirms it — including after it has been paid. So a passenger could null out `payment_ref` and `payment_provider` on their own paid ride, leaving `payment_status = 'paid'` with nothing tying it to a charge in the provider's dashboard.
 
 ### Changed
 | Item | Why |
@@ -43,6 +78,14 @@ branch `routine/issue-88` → `Dev` · closes #88 · migration `20261129143535_r
 
 ---
 
+## 2026-11-29 — #88 Put payment_provider / payment_ref back in the ride request guard
+branch `routine/issue-88` → `Dev` · closes #88 · migration `20261129143535_restore_ride_request_payment_ref_guard.sql`
+
+**Why:** 20260924041653 added both columns to `ride_requests_guard_customer_update()` on purpose and said why — "a customer who could point payment_ref at somebody else's paid transaction would get the same result for free". 20260928150000 then recreated the same function to add the fare columns and did not carry those two forward. `create or replace` does not merge bodies, so the later definition won and the guard has been missing them ever since, while the booking guard from that same 2026-09-24 migration still has them. Two tables, the same rule, enforced differently. What it allowed in practice: `ride_requests_update` lets a customer write to their own row while the *ride* status is `awaiting`, and a prepay ride stays `awaiting` until an operator confirms it — including after it has been paid. So a passenger could null out `payment_ref` and `payment_provider` on their own paid ride, leaving `payment_status = 'paid'` with nothing tying it to a charge in the provider's dashboard.
+
+### Changed
+| Item | Why |
+|---|---|
 | `ride_requests_guard_customer_update()` — `payment_provider` and `payment_ref` restored to the payment-state block | Back to what 20260924041653 intended, with the fare block from 20260928150000 unchanged. Recreated whole because a plpgsql body cannot be patched in place, which is the same mechanism that caused the regression. |
 
 ### Added
@@ -50,6 +93,22 @@ branch `routine/issue-88` → `Dev` · closes #88 · migration `20261129143535_r
 |---|---|
 | Two `tests.denied` cases in the existing "a passenger cannot rewrite the money" block | A passenger setting `payment_ref` or `payment_provider` on their own awaiting request is refused, beside the fare and `payment_status` cases that were already there. The comment names the migration that dropped them, so the next person to recreate this function sees why the lines matter. |
 | A `#88` block covering the reachable version | Sets up a *paid* prepay ride — still `awaiting`, so still inside the customer UPDATE policy — and asserts clearing the reference is refused and the stored reference survives. This is the case that made the gap exploitable rather than theoretical, so it gets its own test. |
+
+### Verification
+| Command | Result |
+|---|---|
+| Migration replay + RLS tests, scratch Postgres 16 | `RLS tests passed` — all 25 migrations apply from an empty database |
+| Deleted the new migration and re-ran the database suite | `ERROR: should have been refused but succeeded: update public.ride_requests set payment_ref = 'forged'` — the hole is real, and the tests catch it rather than describing it |
+| `npm run lint` / `typecheck` / `test` / `build` / `check:bundle` | 0 errors (8 pre-existing warnings), clean, 257 passed, clean, within budget |
+
+### Not changed (deliberately)
+| Item | Why |
+|---|---|
+| The amount check in `mark_payment_paid()` | It is what actually stopped this being a free ride: a cheap payment still cannot settle an expensive fare, whatever the reference says. This change restores the second line of defence, not the first. |
+| The customer UPDATE policy still reaches a paid ride | Narrowing it to unpaid rows would be the deeper fix, but the policy is shared with cancelling, and a passenger must keep being able to cancel. The guard is the right layer for a column rule. |
+
+---
+
 ## 2026-11-29 — #87 Tell a lost payment apart from a rejected one
 branch `routine/issue-87` → `Dev` · closes #87 · migration `20261129143050_payment_webhook_retryable_errors.sql`
 
