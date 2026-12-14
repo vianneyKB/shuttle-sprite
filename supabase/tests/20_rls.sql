@@ -569,4 +569,211 @@ begin;
   end $$;
 rollback;
 
+-- ---------------------------------------------------------
+-- #89  An admin may act on another operator's ride request and booking
+--
+-- dispatch_ride_request() is SECURITY INVOKER, so its three admin branches
+-- only work if the UPDATE policy has one too. :'ADMIN' holds `admin` and
+-- not `operator`, which is exactly the account that used to pass every
+-- check inside the function and then fail on the UPDATE itself. Both
+-- directions are asserted: the admin gets through, and an operator with no
+-- claim on the row still does not.
+-- ---------------------------------------------------------
+begin;
+  set local role authenticated;
+  select set_config('request.jwt.claim.sub', :'ADMIN', true);
+  do $$
+  declare v_row public.ride_requests;
+  begin
+    -- req1 is pax1's awaiting cash ride on OP_A's route, held by nobody.
+    v_row := public.dispatch_ride_request(
+      (select id from public.ride_requests where notes = 'pax1 ride'), 'confirmed');
+    assert v_row.status = 'confirmed', 'an admin may confirm another operator''s ride request';
+
+    -- And a fare correction, which writes the audit row as well as the request.
+    v_row := public.dispatch_ride_request(v_row.id, null, null, 11, 'operator unreachable');
+    assert v_row.fare_per_seat = 11, 'an admin may correct the fare';
+    assert (select count(*) from public.ride_request_fare_adjustments
+            where ride_request_id = v_row.id
+              and changed_by = '55555555-5555-5555-5555-555555555555') = 1,
+      'and the correction is audited against the admin';
+  end $$;
+rollback;
+
+begin;
+  set local role authenticated;
+  select set_config('request.jwt.claim.sub', :'PAX1', true);
+  select public.create_booking(
+    :'VEHICLE_A', 'Pax One', 'p@e.com', '0833330000',
+    2, current_date + 1, '08:00', 3,
+    '[{"address":"Rank A","type":"pickup"},{"address":"Mall B","type":"dropoff"}]'::jsonb);
+
+  -- OP_B owns neither the vehicle nor the booking: the policy hides the row,
+  -- so the UPDATE matches nothing rather than raising.
+  select set_config('request.jwt.claim.sub', :'OP_B', true);
+  do $$
+  declare v_n int;
+  begin
+    update public.bookings set status = 'cancelled';
+    get diagnostics v_n = row_count;
+    assert v_n = 0, 'an operator must not update a booking on another operator''s vehicle';
+  end $$;
+
+  select set_config('request.jwt.claim.sub', :'ADMIN', true);
+  do $$
+  declare v_n int;
+  begin
+    update public.bookings set status = 'cancelled';
+    get diagnostics v_n = row_count;
+    assert v_n = 1, 'an admin may update any booking';
+    assert (select status from public.bookings) = 'cancelled', 'and the change sticks';
+  end $$;
+rollback;
+
+-- ---------------------------------------------------------
+-- #32 still holds for an admin: the write access added by #89 does not
+-- make an unpaid prepay row completable. The money either arrived or it
+-- did not, and cancelling is the way out.
+-- ---------------------------------------------------------
+begin;
+  update public.ride_requests
+     set payment_method = 'prepay', payment_status = 'pending', status = 'in_progress',
+         vehicle_id = :'VEHICLE_A', operator_id = :'OP_A'
+   where notes = 'pax1 ride';
+
+  set local role authenticated;
+  select set_config('request.jwt.claim.sub', :'ADMIN', true);
+  select tests.denied(format(
+    'select public.dispatch_ride_request(%L, ''completed'')',
+    (select id from public.ride_requests where notes = 'pax1 ride')));
+  do $$
+  declare v_row public.ride_requests;
+  begin
+    v_row := public.dispatch_ride_request(
+      (select id from public.ride_requests where notes = 'pax1 ride'), 'cancelled');
+    assert v_row.status = 'cancelled', 'but an admin may cancel it, as #32''s header says';
+  end $$;
+rollback;
+
+-- ---------------------------------------------------------
+-- #91  A second charge for one fare is recorded and flagged, not swallowed
+--
+-- mark_payment_paid() has to stay idempotent for a provider retry and still
+-- tell a retry apart from a genuine double payment. The difference is the
+-- reference: a retry carries the one stored on the row, a second charge
+-- carries the older one start_payment overwrote while it was still live at
+-- the provider. Before #91 both answered already_paid = true and 200 OK, and
+-- nothing was written down.
+--
+-- Run as the session role rather than service_role: the function is SECURITY
+-- DEFINER either way, and the ledger is admin-read-only, so service_role --
+-- which has no BYPASSRLS in this shim -- cannot see the rows it just wrote.
+-- #87 already pins that service_role may call it; the block below pins who
+-- may read it.
+-- ---------------------------------------------------------
+begin;
+  -- A prepay ride whose passenger abandoned checkout ref-91-r1 and started
+  -- ref-91-r2, which is what the row now carries, as start_payment leaves it.
+  update public.ride_requests
+     set payment_method = 'prepay', payment_status = 'pending',
+         payment_provider = 'paystack', payment_ref = 'ref-91-r2',
+         total_price = 500, currency = 'ZAR'
+   where notes = 'pax1 ride';
+
+  do $$
+  declare
+    v_ride uuid;
+    v_paid boolean;
+    v_dup boolean;
+  begin
+    select id into v_ride from public.ride_requests where notes = 'pax1 ride';
+
+    -- The newer checkout is paid: found by reference, settles the ride.
+    select already_paid, duplicate into v_paid, v_dup
+      from public.mark_payment_paid('paystack', 'ref-91-r2', 50000, 'ZAR',
+                                    'ride_request', v_ride);
+    assert v_paid = false and v_dup = false, 'the newer checkout settles the ride';
+
+    -- The provider retries that same webhook. Still a replay, still not an
+    -- error, and it must not append a second ledger row.
+    select already_paid, duplicate into v_paid, v_dup
+      from public.mark_payment_paid('paystack', 'ref-91-r2', 50000, 'ZAR',
+                                    'ride_request', v_ride);
+    assert v_paid = true and v_dup = false, 'a retried webhook is a replay, not a duplicate';
+
+    -- The passenger goes back to the abandoned tab and pays that too. The
+    -- lookup by (paystack, ref-91-r1) misses, the metadata fallback finds the
+    -- ride, and it is already paid under the *other* reference.
+    select already_paid, duplicate into v_paid, v_dup
+      from public.mark_payment_paid('paystack', 'ref-91-r1', 50000, 'ZAR',
+                                    'ride_request', v_ride);
+    assert v_paid = true, 'a second charge does not re-settle the ride';
+    assert v_dup = true, 'a second charge under another reference is a duplicate';
+
+    -- The record that did not exist: both charges, named for what they were.
+    assert (select count(*) from public.payment_events where target_id = v_ride) = 2,
+      format('both charges must be recorded exactly once each, saw %s',
+             (select count(*) from public.payment_events where target_id = v_ride));
+    assert (select outcome from public.payment_events where reference = 'ref-91-r2') = 'settled',
+      'the charge that settled the ride is recorded as settled';
+    assert (select outcome from public.payment_events where reference = 'ref-91-r1') = 'duplicate',
+      'the second charge is recorded as a duplicate';
+    assert (select amount_minor from public.payment_events where reference = 'ref-91-r1') = 50000,
+      'the amount is recorded, so the refund is for a known number';
+    assert (select target_type from public.payment_events where reference = 'ref-91-r1') = 'ride_request',
+      'and what it was a charge for';
+    assert (select payment_ref from public.ride_requests where id = v_ride) = 'ref-91-r2',
+      'a duplicate must not repoint the ride at the charge nobody reconciled';
+  end $$;
+rollback;
+
+-- ---------------------------------------------------------
+-- #91  The ledger is written by mark_payment_paid() alone, and read by
+-- admins alone: it carries provider references for every charge on the
+-- platform, and reconciling a double charge is the only reason to read it.
+-- ---------------------------------------------------------
+begin;
+  update public.ride_requests
+     set payment_method = 'prepay', payment_status = 'pending',
+         payment_provider = 'paystack', payment_ref = 'ref-91-acl',
+         total_price = 500, currency = 'ZAR'
+   where notes = 'pax1 ride';
+  select public.mark_payment_paid('paystack', 'ref-91-acl', 50000, 'ZAR');
+
+  set local role authenticated;
+  select set_config('request.jwt.claim.sub', :'PAX1', true);
+  do $$
+  begin
+    assert (select count(*) from public.payment_events) = 0,
+      'a passenger must not read the payment ledger, not even their own charges';
+  end $$;
+  -- No INSERT policy, so forging a charge raises.
+  select tests.denied('insert into public.payment_events (provider, reference, outcome) values (''paystack'', ''forged'', ''settled'')');
+  -- No UPDATE or DELETE policy either, but those match no rows rather than
+  -- raising, so the proof is the admin assertion below: the charge is still
+  -- there, still recorded as what it was.
+  update public.payment_events set outcome = 'replay';
+  delete from public.payment_events;
+
+  select set_config('request.jwt.claim.sub', :'OP_A', true);
+  do $$
+  begin
+    assert (select count(*) from public.payment_events) = 0,
+      'an operator settles fares through their own rides, not through the ledger';
+  end $$;
+
+  select set_config('request.jwt.claim.sub', :'ADMIN', true);
+  do $$
+  begin
+    assert (select count(*) from public.payment_events) = 1,
+      'an admin reads the ledger - reconciling a double charge is the point of it';
+    assert (select count(*) from public.payment_events
+            where provider = 'paystack' and reference = 'ref-91-acl') = 1,
+      'a passenger cannot erase a payment event';
+    assert (select outcome from public.payment_events
+            where provider = 'paystack' and reference = 'ref-91-acl') = 'settled',
+      'a passenger cannot rewrite a payment event';
+  end $$;
+rollback;
+
 \echo 'RLS tests passed'

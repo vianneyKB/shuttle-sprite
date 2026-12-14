@@ -1,6 +1,7 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/context/AuthContext";
+import { pageRange, takePage, type PageResult } from "@/lib/paging";
 import type { AssignedVehicle, PassengerQueueGroup, PaymentMethod, RideFareAdjustment, RideRequest, RideRequestStatus } from "@/types";
 
 export type DbRideRequest = {
@@ -152,22 +153,36 @@ export const useOperatorRideRequests = () => {
 };
 
 /**
- * Every ride request on the platform, newest first, in every status.
- * `ride_requests_select` only widens past your own rides and your own routes
- * for an admin.
+ * One page of every ride request on the platform, newest first, in every
+ * status. `ride_requests_select` only widens past your own rides and your own
+ * routes for an admin.
+ *
+ * Paged because the admin screen collects the customer and operator id off
+ * every row it is given and asks for all of those names in a single
+ * `profiles?id=in.(…)` query string — see `@/lib/paging` for the limit that
+ * runs into. The query key carries the page, and the `["ride_requests"]`
+ * prefix the Realtime subscription invalidates still covers every page of it.
  */
-export const useAllRideRequests = () => {
+export const useAllRideRequests = (page = 0) => {
   const { user, isAdmin } = useAuth();
   return useQuery({
-    queryKey: ["ride_requests", "all"],
+    queryKey: ["ride_requests", "all", page],
     enabled: !!user && isAdmin,
-    queryFn: async (): Promise<RideRequest[]> => {
+    // Keep the current page on screen while the next one loads, so turning a
+    // page does not flash the spinner over the whole table.
+    placeholderData: keepPreviousData,
+    queryFn: async (): Promise<PageResult<RideRequest>> => {
+      const { from, to } = pageRange(page);
       const { data, error } = await supabase
         .from("ride_requests")
         .select("*")
-        .order("created_at", { ascending: false });
+        .order("created_at", { ascending: false })
+        // created_at alone is not unique, and two rows sharing it could swap
+        // places between page turns and leave one of them unreachable.
+        .order("id", { ascending: false })
+        .range(from, to);
       if (error) throw error;
-      return ((data ?? []) as unknown as DbRideRequest[]).map(mapRideRequest);
+      return takePage(((data ?? []) as unknown as DbRideRequest[]).map(mapRideRequest), page);
     },
   });
 };
