@@ -13,4 +13,5 @@ Allow: /
 User-agent: *
 Allow: /
 
-Sitemap: https://shuttle-sprite.lovable.app/sitemap.xml
+# Host must match DEFAULT_SITE_URL in src/lib/siteUrl.ts; a test checks it.
+Sitemap: https://vianneykb.github.io/shuttle-sprite/sitemap.xml

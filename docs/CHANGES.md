@@ -5,6 +5,10 @@ Full task plan and review: https://claude.ai/artifact/Rcp1nVDs7WbT8Wt2hUFFaz
 
 ---
 
+## 2026-12-03 — #92 Point every SEO tag at the GitHub Pages deploy target
+branch `routine/issue-92` → `Dev` · closes #92 · no migration
+
+**Why:** `PageSeo` hard-coded `https://shuttle-sprite.lovable.app`, and so did `index.html`'s canonical and `og:url`, all three `<loc>`s in `public/sitemap.xml` and the `Sitemap:` line in `public/robots.txt`. A canonical tag tells a search engine "the real version of this page lives at this other address", so every page of the deployed site was asking to be dropped in favour of a host it is not served from — while `deploy.yml` and the README publish to `https://vianneykb.github.io/shuttle-sprite/`. The sitemap was worse than wrong: its URLs had no `/shuttle-sprite/` base path, so all three 404 wherever they are read. The host is now resolved rather than written down — `VITE_SITE_URL` first, then the origin the page is actually served from plus Vite's base, then the deploy target — so a Pages deploy canonicalises to itself with nothing configured, and the three static files the bundler never rewrites are held to the same constant by a test instead of by memory.
 ## 2026-12-01 — #91 A double payment is accepted silently and leaves no record
 branch `routine/issue-91` → `Dev` · closes #91 · migration `20261201041703_payment_events_ledger.sql`
 
@@ -13,6 +17,9 @@ branch `routine/issue-91` → `Dev` · closes #91 · migration `20261201041703_p
 ### Added
 | Item | Why |
 |---|---|
+| `src/lib/siteUrl.ts` — `DEFAULT_SITE_URL`, `resolveSiteUrl()`, `absoluteUrl()`, `trimTrailingSlash()`, `SITEMAP_PATHS` | One module that knows the public address, because the host had to appear in four places and nothing connected them. `resolveSiteUrl` takes its inputs as arguments rather than reading `import.meta.env` itself, so the resolution order is testable without a browser. `absoluteUrl` exists because the obvious `${SITE_URL}${path}` produces `/shuttle-sprite//auth` the moment the base carries a trailing slash — which Vite's `BASE_URL` always does. |
+| `src/lib/__tests__/siteUrl.test.ts` — 13 cases | Nine cover the resolution order and the slash joining. The other four read `index.html`, `public/sitemap.xml` and `public/robots.txt` off disk and assert their URLs equal `absoluteUrl(DEFAULT_SITE_URL, …)`, so the four locations cannot drift apart again silently — which is exactly how this bug arrived. |
+| `VITE_SITE_URL` — declared in `src/vite-env.d.ts`, documented in `README.md` and `.env.example`, passed to the build in `deploy.yml` as `${{ vars.VITE_SITE_URL }}` | A repository *variable*, not a secret: it is a public hostname, and it is only needed once the site has its own domain. Unset is the normal case and is handled by the origin fallback, so the workflow does not gain another thing that can fail. |
 | `public.payment_events` — one row per verified charge that reached the database | The record that did not exist. Columns are the ones the issue named (`provider`, `reference`, `amount_minor`, `currency`, `target_type`, `target_id`, `received_at`) plus `outcome`, which is what makes a double charge queryable rather than merely stored. Unique on `(provider, reference)` and inserted `on conflict do nothing`, so a provider retry appends nothing and — just as important — raises nothing: #87 made every non-`22023` error a 5xx, which the provider retries, so a unique violation here would retry for ever. No foreign key on `target_id`: it is a booking *or* a ride request, and a payment record that disappears with the row it paid for is not a payment record. |
 | `payment_events.outcome`, constrained to `settled` / `replay` / `duplicate` | `settled` flipped the row to paid; `replay` is the provider resending a reference we already acted on; `duplicate` is a second charge against a fare already paid under another reference — money somebody has to refund. Three values rather than a boolean because the first two were already indistinguishable in the logs, which is how this stayed invisible. |
 | `payment_events_target_idx` and a partial `payment_events_duplicate_idx` | The two questions worth asking of a ledger: "everything ever charged against this ride" and "what has been double-charged". The second is partial because duplicates are meant to be rare. |
@@ -24,6 +31,11 @@ branch `routine/issue-91` → `Dev` · closes #91 · migration `20261201041703_p
 ### Changed
 | Item | Why |
 |---|---|
+| `src/components/seo/PageSeo.tsx` — `SITE_URL` resolved, not literal | `resolveSiteUrl({ siteUrl: import.meta.env.VITE_SITE_URL, baseUrl: import.meta.env.BASE_URL, origin: window.location.origin })`, guarded for no window. Still resolved once at module load: neither the origin nor the base path can change without a reload. |
+| `index.html` — canonical and `og:url` → `https://vianneykb.github.io/shuttle-sprite/` | Static HTML, so the host has to be written in; it is the no-JS fallback a crawler sees before React runs. |
+| `public/sitemap.xml` — all three `<loc>`s rehosted *and* given the `/shuttle-sprite/` prefix | The prefix was the half of this that made the file useless rather than merely misleading: `/auth` and `/operator` do not exist at the domain root. |
+| `public/robots.txt` — `Sitemap:` → the deploy target | A sitemap reference has to be absolute, so it carried the wrong host too. |
+| `README.md` — `VITE_SITE_URL` row in the environment table, **Canonical URLs** bullet under Deploy → GitHub Pages | Says which four places share the host and that a domain change means editing the constant and the three static files together, since the test will fail otherwise. |
 | `mark_payment_paid()` returns a fourth column, `duplicate` | True when an already-paid row is presented with a reference other than the one stored. That is the whole distinction between a retry and a second charge, and nothing else in the system could see it. Dropped and recreated rather than `create or replace`d, because replace cannot add a column to a return type; same arguments, same lookup order, same idempotence, same four `22023` refusals as 20261129143050. |
 | The three row lookups in `mark_payment_paid()` take `for update` | Two charges arriving together both read `payment_status = 'pending'` and both settled, which is the same double payment with neither charge flagged. The lock serialises them: one settles, the other waits and is seen as the duplicate it is. |
 | `payment-webhook` logs a duplicate with `console.error`, and returns `outcome` in the body | A duplicate is still 200: the charge is verified and recorded, and no amount of retrying undoes it. But it is the one outcome that needs a human, so it is the one that is logged at a level worth alerting on. |
@@ -33,6 +45,10 @@ branch `routine/issue-91` → `Dev` · closes #91 · migration `20261201041703_p
 |---|---|
 | `npm run lint` | 0 errors, 8 pre-existing shadcn warnings |
 | `npm run typecheck` | clean |
+| `npm test` | 275 passed (23 files), 13 of them new |
+| `npm run build` | clean; `dist/index.html` canonical and `og:url` are the Pages URL, `dist/sitemap.xml` and `dist/robots.txt` carry it too |
+| `npm run check:bundle` | gzip 168.63 kB, within the 200 kB budget |
+| `vite preview` + Playwright on `/shuttle-sprite/auth` | Helmet's canonical and `og:url` render as `http://127.0.0.1:4318/shuttle-sprite/auth` — the served origin, the base path and the route path joined with one slash. The first preview build proved nothing because it had no `VITE_SUPABASE_*`, so `createClient()` threw before React mounted and only the static tag existed; rebuilt with the test values to get a mounted app. |
 | `npm test` | 267 passed (262 before this branch) |
 | `npm run build` | clean |
 | `npm run check:bundle` | gzip 168.37 kB of a 200 kB budget — OK |
@@ -42,6 +58,9 @@ branch `routine/issue-91` → `Dev` · closes #91 · migration `20261201041703_p
 ### Not changed (deliberately)
 | Item | Why |
 |---|---|
+| `index.html` keeps a static canonical while `PageSeo` adds a second one | A page therefore carries two canonical tags with different paths, which crawlers resolve by ignoring both. Pre-existing — it was true when both said `lovable.app` — and fixing it is a choice between dropping the no-JS fallback and teaching Helmet to replace the static tag. Out of scope here; worth its own issue. |
+| `og:image`, `twitter:image` (`pub-….r2.dev`), `author` = Lovable, `twitter:site` = `@lovable_dev` in `index.html` | Lovable branding, not self-referential URLs: the images still resolve and nothing about them 404s or redirects crawlers. #92 is about the tags that name this site's own address. |
+| `/operator` still listed in the sitemap | It is behind a role guard, so indexing it was always of little use, but removing a URL is a content decision rather than the host fix this issue asked for. |
 | A refused charge is still only in the function logs | `mark_payment_paid()` raises `22023` for a short amount, an unknown reference or a wrong currency, and the raise rolls the transaction back — so an insert before it is lost too. Recording those needs a second transaction, which Postgres has no clean way to do from inside a function. The webhook already logs them with the SQLSTATE (#87). The ledger covers verified charges that landed, which is what the issue asked for. |
 | `start_payment` still overwrites `payment_ref` without closing the old checkout | Expiring the abandoned transaction at the provider would stop the second charge happening at all, which is better than recording it — but it is a provider API call per abandoned checkout, in both adapters, and the issue asks for the record. Worth its own issue. |
 | No admin screen for the ledger | The table is admin-readable and that is what makes reconciliation possible; a screen is a separate piece of work, and the admin screens have their own open issue (#90). |
