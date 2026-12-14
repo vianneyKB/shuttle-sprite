@@ -9,6 +9,46 @@ Full task plan and review: https://claude.ai/artifact/Rcp1nVDs7WbT8Wt2hUFFaz
 branch `routine/issue-91` → `Dev` · closes #91 · migration `20261201041703_payment_events_ledger.sql`
 
 **Why:** two correct behaviours in `mark_payment_paid()` combined into a silent one. It is idempotent because providers retry webhooks, and it falls back to the target id the provider echoes back from the checkout metadata because `start_payment` overwrites `payment_ref` when a passenger starts a second checkout, so money that arrived must still land somewhere. Put together: a passenger starts a checkout for a R500 ride (`R1`), abandons it, starts another (`R2`, now on the row), pays `R2` — settled — then returns to the still-open `R1` tab and pays that too. The lookup by `(paystack, R1)` misses, the metadata fallback finds the ride, it is already `paid`, so the function answered `already_paid = true` and the webhook answered 200 OK. R1000 taken for a R500 fare, and the database held no trace of it: one `payment_ref` column, still showing `R2`. The only evidence was a `console.log` line in the function logs, which is not somewhere anyone looks until a passenger complains. The `PaymentEvent` type comment already anticipated step 4 — attribution was handled, the duplicate was not. This takes the fuller of the two options in the issue: a flag so the webhook can alert, *and* a place to write the charge down, because "leaves no record" is half the title.
+
+### Added
+| Item | Why |
+|---|---|
+| `public.payment_events` — one row per verified charge that reached the database | The record that did not exist. Columns are the ones the issue named (`provider`, `reference`, `amount_minor`, `currency`, `target_type`, `target_id`, `received_at`) plus `outcome`, which is what makes a double charge queryable rather than merely stored. Unique on `(provider, reference)` and inserted `on conflict do nothing`, so a provider retry appends nothing and — just as important — raises nothing: #87 made every non-`22023` error a 5xx, which the provider retries, so a unique violation here would retry for ever. No foreign key on `target_id`: it is a booking *or* a ride request, and a payment record that disappears with the row it paid for is not a payment record. |
+| `payment_events.outcome`, constrained to `settled` / `replay` / `duplicate` | `settled` flipped the row to paid; `replay` is the provider resending a reference we already acted on; `duplicate` is a second charge against a fare already paid under another reference — money somebody has to refund. Three values rather than a boolean because the first two were already indistinguishable in the logs, which is how this stayed invisible. |
+| `payment_events_target_idx` and a partial `payment_events_duplicate_idx` | The two questions worth asking of a ledger: "everything ever charged against this ride" and "what has been double-charged". The second is partial because duplicates are meant to be rare. |
+| `payment_events_select`, admins only | Reconciling a double charge is the only reason to read it, and it carries provider references for every charge on the platform. There is deliberately no INSERT, UPDATE or DELETE policy: rows come from `mark_payment_paid()`, which is SECURITY DEFINER and `service_role` only, so no client can forge or erase a charge. |
+| `settleOutcome()`, `SettleOutcome` and `SettledPayment` in `supabase/functions/_shared/http.ts` | The Edge Functions need Deno so the Vitest suite cannot load them; the same arrangement `settleFailureStatus` / `SETTLE_REJECTED` already uses puts the decision where a test can reach it. It checks `duplicate` *before* `already_paid`, because a duplicate is always also already-paid — reading them the other way round is exactly how a second charge looked like a webhook retry. |
+| 5 tests in `supabase/functions/_shared/__tests__/payments.test.ts` | Settled, replay and duplicate each classified; a missing or malformed row treated as `settled` rather than paging somebody over an absent field; and one that pins the three names against the `outcome` constraint, so renaming a value in the migration without renaming it here fails rather than letting the ledger and the logs describe one charge differently. |
+| Two `#91` blocks in `supabase/tests/20_rls.sql` | The first walks the issue's four steps: the newer checkout settles, its retry is a replay and appends no second row, the abandoned checkout is flagged `duplicate`, both charges are in the ledger under the right outcomes and amount, and the ride still points at the reference that was reconciled. The second pins who may touch the ledger — passenger and operator read nothing, a forged insert raises, an UPDATE or DELETE matches no rows, and the admin assertion afterwards proves the charge is still there unchanged. |
+
+### Changed
+| Item | Why |
+|---|---|
+| `mark_payment_paid()` returns a fourth column, `duplicate` | True when an already-paid row is presented with a reference other than the one stored. That is the whole distinction between a retry and a second charge, and nothing else in the system could see it. Dropped and recreated rather than `create or replace`d, because replace cannot add a column to a return type; same arguments, same lookup order, same idempotence, same four `22023` refusals as 20261129143050. |
+| The three row lookups in `mark_payment_paid()` take `for update` | Two charges arriving together both read `payment_status = 'pending'` and both settled, which is the same double payment with neither charge flagged. The lock serialises them: one settles, the other waits and is seen as the duplicate it is. |
+| `payment-webhook` logs a duplicate with `console.error`, and returns `outcome` in the body | A duplicate is still 200: the charge is verified and recorded, and no amount of retrying undoes it. But it is the one outcome that needs a human, so it is the one that is logged at a level worth alerting on. |
+
+### Verification
+| Command | Result |
+|---|---|
+| `npm run lint` | 0 errors, 8 pre-existing shadcn warnings |
+| `npm run typecheck` | clean |
+| `npm test` | 267 passed (262 before this branch) |
+| `npm run build` | clean |
+| `npm run check:bundle` | gzip 168.37 kB of a 200 kB budget — OK |
+| Migration replay + RLS tests, scratch Postgres 16 | `RLS tests passed` — all 26 migrations apply from an empty database |
+| Replaced `v_duplicate := v_ref is distinct from _reference` with `v_duplicate := false` and re-ran the database suite | `ERROR: a second charge under another reference is a duplicate` — the test holds the contract rather than describing it |
+
+### Not changed (deliberately)
+| Item | Why |
+|---|---|
+| A refused charge is still only in the function logs | `mark_payment_paid()` raises `22023` for a short amount, an unknown reference or a wrong currency, and the raise rolls the transaction back — so an insert before it is lost too. Recording those needs a second transaction, which Postgres has no clean way to do from inside a function. The webhook already logs them with the SQLSTATE (#87). The ledger covers verified charges that landed, which is what the issue asked for. |
+| `start_payment` still overwrites `payment_ref` without closing the old checkout | Expiring the abandoned transaction at the provider would stop the second charge happening at all, which is better than recording it — but it is a provider API call per abandoned checkout, in both adapters, and the issue asks for the record. Worth its own issue. |
+| No admin screen for the ledger | The table is admin-readable and that is what makes reconciliation possible; a screen is a separate piece of work, and the admin screens have their own open issue (#90). |
+| `already_paid` kept alongside `duplicate` | A replay and a duplicate are both already-paid and the webhook wants to tell them apart, so collapsing the two into one column would just move the ambiguity. |
+
+---
+
 ## 2026-12-02 — #90 Page the admin tables so the name lookup stops outgrowing its URL
 branch `routine/issue-90` → `Dev` · closes #90 · no migration
 
@@ -21,13 +61,6 @@ branch `routine/issue-89` → `Dev` · closes #89 · migration `20261130041605_a
 ### Added
 | Item | Why |
 |---|---|
-| `public.payment_events` — one row per verified charge that reached the database | The record that did not exist. Columns are the ones the issue named (`provider`, `reference`, `amount_minor`, `currency`, `target_type`, `target_id`, `received_at`) plus `outcome`, which is what makes a double charge queryable rather than merely stored. Unique on `(provider, reference)` and inserted `on conflict do nothing`, so a provider retry appends nothing and — just as important — raises nothing: #87 made every non-`22023` error a 5xx, which the provider retries, so a unique violation here would retry for ever. No foreign key on `target_id`: it is a booking *or* a ride request, and a payment record that disappears with the row it paid for is not a payment record. |
-| `payment_events.outcome`, constrained to `settled` / `replay` / `duplicate` | `settled` flipped the row to paid; `replay` is the provider resending a reference we already acted on; `duplicate` is a second charge against a fare already paid under another reference — money somebody has to refund. Three values rather than a boolean because the first two were already indistinguishable in the logs, which is how this stayed invisible. |
-| `payment_events_target_idx` and a partial `payment_events_duplicate_idx` | The two questions worth asking of a ledger: "everything ever charged against this ride" and "what has been double-charged". The second is partial because duplicates are meant to be rare. |
-| `payment_events_select`, admins only | Reconciling a double charge is the only reason to read it, and it carries provider references for every charge on the platform. There is deliberately no INSERT, UPDATE or DELETE policy: rows come from `mark_payment_paid()`, which is SECURITY DEFINER and `service_role` only, so no client can forge or erase a charge. |
-| `settleOutcome()`, `SettleOutcome` and `SettledPayment` in `supabase/functions/_shared/http.ts` | The Edge Functions need Deno so the Vitest suite cannot load them; the same arrangement `settleFailureStatus` / `SETTLE_REJECTED` already uses puts the decision where a test can reach it. It checks `duplicate` *before* `already_paid`, because a duplicate is always also already-paid — reading them the other way round is exactly how a second charge looked like a webhook retry. |
-| 5 tests in `supabase/functions/_shared/__tests__/payments.test.ts` | Settled, replay and duplicate each classified; a missing or malformed row treated as `settled` rather than paging somebody over an absent field; and one that pins the three names against the `outcome` constraint, so renaming a value in the migration without renaming it here fails rather than letting the ledger and the logs describe one charge differently. |
-| Two `#91` blocks in `supabase/tests/20_rls.sql` | The first walks the issue's four steps: the newer checkout settles, its retry is a replay and appends no second row, the abandoned checkout is flagged `duplicate`, both charges are in the ledger under the right outcomes and amount, and the ride still points at the reference that was reconciled. The second pins who may touch the ledger — passenger and operator read nothing, a forged insert raises, an UPDATE or DELETE matches no rows, and the admin assertion afterwards proves the charge is still there unchanged. |
 | `src/lib/paging.ts` — `ADMIN_PAGE_SIZE`, `PageResult<T>`, `pageRange`, `takePage`, `emptyPage`, `pageRangeLabel` | The arithmetic is shared by two hooks and two components and is the part worth testing, so it sits in `lib/` rather than being written twice. `pageRange` asks PostgREST for one row *more* than the page shows; `takePage` trims that sentinel off and reports whether it was there. That is what tells the pager a next page exists without a `count: "exact"` query, which would scan the whole table on every page turn. |
 | `src/lib/__tests__/paging.test.ts` — 12 tests | The off-by-one is where this would break: that `.range(from, to)` is inclusive and so spans `pageSize + 1` rows, that an exactly-full last page reports `hasMore: false` while a full page with a sentinel reports `true`, that `pageRangeLabel` ends a short last page where the rows really end rather than where the page could have, and that a negative or `NaN` page clamps to 0 instead of asking for a negative range. |
 | `src/components/admin/TablePager.tsx` | Previous / next plus the range it is showing, shared by both tables so they page identically. Buttons rather than the shadcn `pagination` primitives, which render `<a>` with no `href` and so cannot carry the disabled state the ends of the list need. |
@@ -40,9 +73,6 @@ branch `routine/issue-89` → `Dev` · closes #89 · migration `20261130041605_a
 ### Changed
 | Item | Why |
 |---|---|
-| `mark_payment_paid()` returns a fourth column, `duplicate` | True when an already-paid row is presented with a reference other than the one stored. That is the whole distinction between a retry and a second charge, and nothing else in the system could see it. Dropped and recreated rather than `create or replace`d, because replace cannot add a column to a return type; same arguments, same lookup order, same idempotence, same four `22023` refusals as 20261129143050. |
-| The three row lookups in `mark_payment_paid()` take `for update` | Two charges arriving together both read `payment_status = 'pending'` and both settled, which is the same double payment with neither charge flagged. The lock serialises them: one settles, the other waits and is seen as the duplicate it is. |
-| `payment-webhook` logs a duplicate with `console.error`, and returns `outcome` in the body | A duplicate is still 200: the charge is verified and recorded, and no amount of retrying undoes it. But it is the one outcome that needs a human, so it is the one that is logged at a level worth alerting on. |
 | `useAllRideRequests(page = 0)` returns `PageResult<RideRequest>` | `.range(from, to)` from `pageRange`, and the page is part of the query key. The `["ride_requests"]` prefix that the Realtime subscription invalidates still covers every page of it, so a live change still refreshes the page being looked at. |
 | `useAllBookings(page = 0)` returns `PageResult<Booking>` | Same shape. The sentinel row is dropped *before* `fetchBookingsWithStops` runs, so a page turn never fetches stops for a booking it is not going to show. |
 | Both hooks set `placeholderData: keepPreviousData` | Without it, every page turn unmounts the table for a spinner and the screen jumps. With it the current rows stay put and the pager disables itself while the next page is in flight, via `isPlaceholderData`. |
@@ -56,11 +86,6 @@ branch `routine/issue-89` → `Dev` · closes #89 · migration `20261130041605_a
 |---|---|
 | `npm run lint` | 0 errors, 8 pre-existing shadcn warnings |
 | `npm run typecheck` | clean |
-| `npm test` | 267 passed (262 before this branch) |
-| `npm run build` | clean |
-| `npm run check:bundle` | gzip 168.37 kB of a 200 kB budget — OK |
-| Migration replay + RLS tests, scratch Postgres 16 | `RLS tests passed` — all 26 migrations apply from an empty database |
-| Replaced `v_duplicate := v_ref is distinct from _reference` with `v_duplicate := false` and re-ran the database suite | `ERROR: a second charge under another reference is a duplicate` — the test holds the contract rather than describing it |
 | `npm test` | 274 passed (262 before this branch) |
 | `npm run build` | clean |
 | `npm run check:bundle` | gzip 168.64 kB of a 200 kB budget — OK |
@@ -74,10 +99,6 @@ branch `routine/issue-89` → `Dev` · closes #89 · migration `20261130041605_a
 ### Not changed (deliberately)
 | Item | Why |
 |---|---|
-| A refused charge is still only in the function logs | `mark_payment_paid()` raises `22023` for a short amount, an unknown reference or a wrong currency, and the raise rolls the transaction back — so an insert before it is lost too. Recording those needs a second transaction, which Postgres has no clean way to do from inside a function. The webhook already logs them with the SQLSTATE (#87). The ledger covers verified charges that landed, which is what the issue asked for. |
-| `start_payment` still overwrites `payment_ref` without closing the old checkout | Expiring the abandoned transaction at the provider would stop the second charge happening at all, which is better than recording it — but it is a provider API call per abandoned checkout, in both adapters, and the issue asks for the record. Worth its own issue. |
-| No admin screen for the ledger | The table is admin-readable and that is what makes reconciliation possible; a screen is a separate piece of work, and the admin screens have their own open issue (#90). |
-| `already_paid` kept alongside `duplicate` | A replay and a duplicate are both already-paid and the webhook wants to tell them apart, so collapsing the two into one column would just move the ambiguity. |
 | `useMyBookings`, `useOperatorBookings`, `useMyRideRequests`, `useOperatorRideRequests` | All still unbounded, but none of them feeds `useProfileSummaries`, which is the failure this issue is about, and all four are scoped by RLS to one person's or one fleet's rows. `useOperatorBookings` is the one that will want this next; it is not this issue. |
 | `useVehicles()` in `AllBookings` | Still loads the whole fleet to resolve each booking's operator. Paging it would mean a vehicle on this page of bookings might not be in this page of vehicles, which needs a join rather than a bound. Out of scope. |
 | `mapBooking` rescanning the whole stops array per booking | That is #93. Paging caps the array at one page's worth, which makes it cheaper, not correct. |
