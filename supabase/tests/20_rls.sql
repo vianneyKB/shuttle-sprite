@@ -767,8 +767,12 @@ begin;
   begin
     assert (select count(*) from public.payment_events) = 1,
       'an admin reads the ledger - reconciling a double charge is the point of it';
-    assert (select outcome from public.payment_events) = 'settled',
-      'and a passenger cannot rewrite or erase a charge they wish had not happened';
+    assert (select count(*) from public.payment_events
+            where provider = 'paystack' and reference = 'ref-91-acl') = 1,
+      'a passenger cannot erase a payment event';
+    assert (select outcome from public.payment_events
+            where provider = 'paystack' and reference = 'ref-91-acl') = 'settled',
+      'a passenger cannot rewrite a payment event';
   end $$;
 rollback;
 
