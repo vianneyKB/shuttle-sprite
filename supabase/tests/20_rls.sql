@@ -569,4 +569,90 @@ begin;
   end $$;
 rollback;
 
+-- ---------------------------------------------------------
+-- #89  An admin may act on another operator's ride request and booking
+--
+-- dispatch_ride_request() is SECURITY INVOKER, so its three admin branches
+-- only work if the UPDATE policy has one too. :'ADMIN' holds `admin` and
+-- not `operator`, which is exactly the account that used to pass every
+-- check inside the function and then fail on the UPDATE itself. Both
+-- directions are asserted: the admin gets through, and an operator with no
+-- claim on the row still does not.
+-- ---------------------------------------------------------
+begin;
+  set local role authenticated;
+  select set_config('request.jwt.claim.sub', :'ADMIN', true);
+  do $$
+  declare v_row public.ride_requests;
+  begin
+    -- req1 is pax1's awaiting cash ride on OP_A's route, held by nobody.
+    v_row := public.dispatch_ride_request(
+      (select id from public.ride_requests where notes = 'pax1 ride'), 'confirmed');
+    assert v_row.status = 'confirmed', 'an admin may confirm another operator''s ride request';
+
+    -- And a fare correction, which writes the audit row as well as the request.
+    v_row := public.dispatch_ride_request(v_row.id, null, null, 11, 'operator unreachable');
+    assert v_row.fare_per_seat = 11, 'an admin may correct the fare';
+    assert (select count(*) from public.ride_request_fare_adjustments
+            where ride_request_id = v_row.id
+              and changed_by = '55555555-5555-5555-5555-555555555555') = 1,
+      'and the correction is audited against the admin';
+  end $$;
+rollback;
+
+begin;
+  set local role authenticated;
+  select set_config('request.jwt.claim.sub', :'PAX1', true);
+  select public.create_booking(
+    :'VEHICLE_A', 'Pax One', 'p@e.com', '0833330000',
+    2, current_date + 1, '08:00', 3,
+    '[{"address":"Rank A","type":"pickup"},{"address":"Mall B","type":"dropoff"}]'::jsonb);
+
+  -- OP_B owns neither the vehicle nor the booking: the policy hides the row,
+  -- so the UPDATE matches nothing rather than raising.
+  select set_config('request.jwt.claim.sub', :'OP_B', true);
+  do $$
+  declare v_n int;
+  begin
+    update public.bookings set status = 'cancelled';
+    get diagnostics v_n = row_count;
+    assert v_n = 0, 'an operator must not update a booking on another operator''s vehicle';
+  end $$;
+
+  select set_config('request.jwt.claim.sub', :'ADMIN', true);
+  do $$
+  declare v_n int;
+  begin
+    update public.bookings set status = 'cancelled';
+    get diagnostics v_n = row_count;
+    assert v_n = 1, 'an admin may update any booking';
+    assert (select status from public.bookings) = 'cancelled', 'and the change sticks';
+  end $$;
+rollback;
+
+-- ---------------------------------------------------------
+-- #32 still holds for an admin: the write access added by #89 does not
+-- make an unpaid prepay row completable. The money either arrived or it
+-- did not, and cancelling is the way out.
+-- ---------------------------------------------------------
+begin;
+  update public.ride_requests
+     set payment_method = 'prepay', payment_status = 'pending', status = 'in_progress',
+         vehicle_id = :'VEHICLE_A', operator_id = :'OP_A'
+   where notes = 'pax1 ride';
+
+  set local role authenticated;
+  select set_config('request.jwt.claim.sub', :'ADMIN', true);
+  select tests.denied(format(
+    'select public.dispatch_ride_request(%L, ''completed'')',
+    (select id from public.ride_requests where notes = 'pax1 ride')));
+  do $$
+  declare v_row public.ride_requests;
+  begin
+    v_row := public.dispatch_ride_request(
+      (select id from public.ride_requests where notes = 'pax1 ride'), 'cancelled');
+    assert v_row.status = 'cancelled', 'but an admin may cancel it, as #32''s header says';
+  end $$;
+rollback;
+
 \echo 'RLS tests passed'
