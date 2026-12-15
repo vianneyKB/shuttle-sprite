@@ -36,6 +36,22 @@ const mapStop = (s: DbRouteStop): RouteStop => ({
   lng: Number(s.lng),
 });
 
+/**
+ * Group every stop by the route it belongs to, so each route is handed its own
+ * array instead of `mapRoute` filtering the whole set once per route — one pass
+ * over the stops rather than routes × stops comparisons.
+ */
+export const groupStopsByRoute = (stops: DbRouteStop[]): Map<string, DbRouteStop[]> => {
+  const byRoute = new Map<string, DbRouteStop[]>();
+  for (const s of stops) {
+    const existing = byRoute.get(s.route_id);
+    if (existing) existing.push(s);
+    else byRoute.set(s.route_id, [s]);
+  }
+  return byRoute;
+};
+
+/** `stops` must be only this route's stops — see `groupStopsByRoute`. */
 export const mapRoute = (r: DbRoute, stops: DbRouteStop[]): ShuttleRoute => ({
   id: r.id,
   operatorId: r.operator_id,
@@ -45,7 +61,7 @@ export const mapRoute = (r: DbRoute, stops: DbRouteStop[]): ShuttleRoute => ({
   geometry: r.geometry ?? { type: "LineString", coordinates: [] },
   isActive: r.is_active,
   stops: stops
-    .filter((s) => s.route_id === r.id)
+    .slice()
     .sort((a, b) => a.stop_order - b.stop_order)
     .map(mapStop),
   createdAt: new Date(r.created_at),
@@ -60,7 +76,8 @@ const fetchRoutesWithStops = async (routes: DbRoute[]): Promise<ShuttleRoute[]> 
     .select("*")
     .in("route_id", ids);
   if (error) throw error;
-  return routes.map((r) => mapRoute(r, (stops ?? []) as unknown as DbRouteStop[]));
+  const byRoute = groupStopsByRoute((stops ?? []) as unknown as DbRouteStop[]);
+  return routes.map((r) => mapRoute(r, byRoute.get(r.id) ?? []));
 };
 
 export const useShuttleRoutes = () =>
