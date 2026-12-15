@@ -5,6 +5,14 @@ Full task plan and review: https://claude.ai/artifact/Rcp1nVDs7WbT8Wt2hUFFaz
 
 ---
 
+## 2026-12-04 — #93 mapBooking rescans the whole stops array once per booking
+branch `routine/issue-93` → `Dev` · closes #93 · no migration
+
+**Why:** `fetchBookingsWithStops` fetches every booking's stops in one query — correctly, no query per row — and then handed that whole array to `mapBooking` for each booking, which filtered it down with `stops.filter((s) => s.booking_id === b.id)`. That is bookings × stops comparisons on the main thread before the first row renders: with the 1,000 bookings and 4,000 stops an admin screen can reach, four million of them. Harmless at today's volume, which is why this was filed as a nice-to-have, but it is the kind of cost that only shows up once there is real data in the database and then shows up as a pause on the busiest screen. Grouping the stops once — a single pass building a `Map` keyed by `booking_id` — makes it bookings + stops instead, and the `.filter` disappears from the mapper.
+## 2026-12-03 — #92 Point every SEO tag at the GitHub Pages deploy target
+branch `routine/issue-92` → `Dev` · closes #92 · no migration
+
+**Why:** `PageSeo` hard-coded `https://shuttle-sprite.lovable.app`, and so did `index.html`'s canonical and `og:url`, all three `<loc>`s in `public/sitemap.xml` and the `Sitemap:` line in `public/robots.txt`. A canonical tag tells a search engine "the real version of this page lives at this other address", so every page of the deployed site was asking to be dropped in favour of a host it is not served from — while `deploy.yml` and the README publish to `https://vianneykb.github.io/shuttle-sprite/`. The sitemap was worse than wrong: its URLs had no `/shuttle-sprite/` base path, so all three 404 wherever they are read. The host is now resolved rather than written down — `VITE_SITE_URL` first, then the origin the page is actually served from plus Vite's base, then the deploy target — so a Pages deploy canonicalises to itself with nothing configured, and the three static files the bundler never rewrites are held to the same constant by a test instead of by memory.
 ## 2026-12-01 — #91 A double payment is accepted silently and leaves no record
 branch `routine/issue-91` → `Dev` · closes #91 · migration `20261201041703_payment_events_ledger.sql`
 
@@ -13,6 +21,9 @@ branch `routine/issue-91` → `Dev` · closes #91 · migration `20261201041703_p
 ### Added
 | Item | Why |
 |---|---|
+| `src/lib/siteUrl.ts` — `DEFAULT_SITE_URL`, `resolveSiteUrl()`, `absoluteUrl()`, `trimTrailingSlash()`, `SITEMAP_PATHS` | One module that knows the public address, because the host had to appear in four places and nothing connected them. `resolveSiteUrl` takes its inputs as arguments rather than reading `import.meta.env` itself, so the resolution order is testable without a browser. `absoluteUrl` exists because the obvious `${SITE_URL}${path}` produces `/shuttle-sprite//auth` the moment the base carries a trailing slash — which Vite's `BASE_URL` always does. |
+| `src/lib/__tests__/siteUrl.test.ts` — 13 cases | Nine cover the resolution order and the slash joining. The other four read `index.html`, `public/sitemap.xml` and `public/robots.txt` off disk and assert their URLs equal `absoluteUrl(DEFAULT_SITE_URL, …)`, so the four locations cannot drift apart again silently — which is exactly how this bug arrived. |
+| `VITE_SITE_URL` — declared in `src/vite-env.d.ts`, documented in `README.md` and `.env.example`, passed to the build in `deploy.yml` as `${{ vars.VITE_SITE_URL }}` | A repository *variable*, not a secret: it is a public hostname, and it is only needed once the site has its own domain. Unset is the normal case and is handled by the origin fallback, so the workflow does not gain another thing that can fail. |
 | `public.payment_events` — one row per verified charge that reached the database | The record that did not exist. Columns are the ones the issue named (`provider`, `reference`, `amount_minor`, `currency`, `target_type`, `target_id`, `received_at`) plus `outcome`, which is what makes a double charge queryable rather than merely stored. Unique on `(provider, reference)` and inserted `on conflict do nothing`, so a provider retry appends nothing and — just as important — raises nothing: #87 made every non-`22023` error a 5xx, which the provider retries, so a unique violation here would retry for ever. No foreign key on `target_id`: it is a booking *or* a ride request, and a payment record that disappears with the row it paid for is not a payment record. |
 | `payment_events.outcome`, constrained to `settled` / `replay` / `duplicate` | `settled` flipped the row to paid; `replay` is the provider resending a reference we already acted on; `duplicate` is a second charge against a fare already paid under another reference — money somebody has to refund. Three values rather than a boolean because the first two were already indistinguishable in the logs, which is how this stayed invisible. |
 | `payment_events_target_idx` and a partial `payment_events_duplicate_idx` | The two questions worth asking of a ledger: "everything ever charged against this ride" and "what has been double-charged". The second is partial because duplicates are meant to be rare. |
@@ -24,6 +35,11 @@ branch `routine/issue-91` → `Dev` · closes #91 · migration `20261201041703_p
 ### Changed
 | Item | Why |
 |---|---|
+| `src/components/seo/PageSeo.tsx` — `SITE_URL` resolved, not literal | `resolveSiteUrl({ siteUrl: import.meta.env.VITE_SITE_URL, baseUrl: import.meta.env.BASE_URL, origin: window.location.origin })`, guarded for no window. Still resolved once at module load: neither the origin nor the base path can change without a reload. |
+| `index.html` — canonical and `og:url` → `https://vianneykb.github.io/shuttle-sprite/` | Static HTML, so the host has to be written in; it is the no-JS fallback a crawler sees before React runs. |
+| `public/sitemap.xml` — all three `<loc>`s rehosted *and* given the `/shuttle-sprite/` prefix | The prefix was the half of this that made the file useless rather than merely misleading: `/auth` and `/operator` do not exist at the domain root. |
+| `public/robots.txt` — `Sitemap:` → the deploy target | A sitemap reference has to be absolute, so it carried the wrong host too. |
+| `README.md` — `VITE_SITE_URL` row in the environment table, **Canonical URLs** bullet under Deploy → GitHub Pages | Says which four places share the host and that a domain change means editing the constant and the three static files together, since the test will fail otherwise. |
 | `mark_payment_paid()` returns a fourth column, `duplicate` | True when an already-paid row is presented with a reference other than the one stored. That is the whole distinction between a retry and a second charge, and nothing else in the system could see it. Dropped and recreated rather than `create or replace`d, because replace cannot add a column to a return type; same arguments, same lookup order, same idempotence, same four `22023` refusals as 20261129143050. |
 | The three row lookups in `mark_payment_paid()` take `for update` | Two charges arriving together both read `payment_status = 'pending'` and both settled, which is the same double payment with neither charge flagged. The lock serialises them: one settles, the other waits and is seen as the duplicate it is. |
 | `payment-webhook` logs a duplicate with `console.error`, and returns `outcome` in the body | A duplicate is still 200: the charge is verified and recorded, and no amount of retrying undoes it. But it is the one outcome that needs a human, so it is the one that is logged at a level worth alerting on. |
@@ -33,6 +49,10 @@ branch `routine/issue-91` → `Dev` · closes #91 · migration `20261201041703_p
 |---|---|
 | `npm run lint` | 0 errors, 8 pre-existing shadcn warnings |
 | `npm run typecheck` | clean |
+| `npm test` | 275 passed (23 files), 13 of them new |
+| `npm run build` | clean; `dist/index.html` canonical and `og:url` are the Pages URL, `dist/sitemap.xml` and `dist/robots.txt` carry it too |
+| `npm run check:bundle` | gzip 168.63 kB, within the 200 kB budget |
+| `vite preview` + Playwright on `/shuttle-sprite/auth` | Helmet's canonical and `og:url` render as `http://127.0.0.1:4318/shuttle-sprite/auth` — the served origin, the base path and the route path joined with one slash. The first preview build proved nothing because it had no `VITE_SUPABASE_*`, so `createClient()` threw before React mounted and only the static tag existed; rebuilt with the test values to get a mounted app. |
 | `npm test` | 267 passed (262 before this branch) |
 | `npm run build` | clean |
 | `npm run check:bundle` | gzip 168.37 kB of a 200 kB budget — OK |
@@ -42,6 +62,9 @@ branch `routine/issue-91` → `Dev` · closes #91 · migration `20261201041703_p
 ### Not changed (deliberately)
 | Item | Why |
 |---|---|
+| `index.html` keeps a static canonical while `PageSeo` adds a second one | A page therefore carries two canonical tags with different paths, which crawlers resolve by ignoring both. Pre-existing — it was true when both said `lovable.app` — and fixing it is a choice between dropping the no-JS fallback and teaching Helmet to replace the static tag. Out of scope here; worth its own issue. |
+| `og:image`, `twitter:image` (`pub-….r2.dev`), `author` = Lovable, `twitter:site` = `@lovable_dev` in `index.html` | Lovable branding, not self-referential URLs: the images still resolve and nothing about them 404s or redirects crawlers. #92 is about the tags that name this site's own address. |
+| `/operator` still listed in the sitemap | It is behind a role guard, so indexing it was always of little use, but removing a URL is a content decision rather than the host fix this issue asked for. |
 | A refused charge is still only in the function logs | `mark_payment_paid()` raises `22023` for a short amount, an unknown reference or a wrong currency, and the raise rolls the transaction back — so an insert before it is lost too. Recording those needs a second transaction, which Postgres has no clean way to do from inside a function. The webhook already logs them with the SQLSTATE (#87). The ledger covers verified charges that landed, which is what the issue asked for. |
 | `start_payment` still overwrites `payment_ref` without closing the old checkout | Expiring the abandoned transaction at the provider would stop the second charge happening at all, which is better than recording it — but it is a provider API call per abandoned checkout, in both adapters, and the issue asks for the record. Worth its own issue. |
 | No admin screen for the ledger | The table is admin-readable and that is what makes reconciliation possible; a screen is a separate piece of work, and the admin screens have their own open issue (#90). |
@@ -61,6 +84,8 @@ branch `routine/issue-89` → `Dev` · closes #89 · migration `20261130041605_a
 ### Added
 | Item | Why |
 |---|---|
+| `groupStopsByBooking(stops)` in `src/hooks/useBookings.ts` | One pass over the stops returning `Map<string, DbStop[]>`. Exported rather than kept local because the guarantee it carries — a booking is only ever handed its own stops — is the one the deleted `.filter` used to carry, and that belongs in a test. Absent key rather than an empty array for a booking with no stops; the caller's `?? []` covers it. |
+| 4 tests in `src/hooks/__tests__/mappers.test.ts` | Three on the helper: each booking gets only its own stops, a booking with no stops has no entry, an empty input gives an empty map. One on the mapper: `mapBooking` over a grouped map still drops another booking's stop, which is the old `.filter` test rewritten against the new arrangement so the guarantee stays pinned rather than being quietly dropped with the line that enforced it. |
 | `src/lib/paging.ts` — `ADMIN_PAGE_SIZE`, `PageResult<T>`, `pageRange`, `takePage`, `emptyPage`, `pageRangeLabel` | The arithmetic is shared by two hooks and two components and is the part worth testing, so it sits in `lib/` rather than being written twice. `pageRange` asks PostgREST for one row *more* than the page shows; `takePage` trims that sentinel off and reports whether it was there. That is what tells the pager a next page exists without a `count: "exact"` query, which would scan the whole table on every page turn. |
 | `src/lib/__tests__/paging.test.ts` — 12 tests | The off-by-one is where this would break: that `.range(from, to)` is inclusive and so spans `pageSize + 1` rows, that an exactly-full last page reports `hasMore: false` while a full page with a sentinel reports `true`, that `pageRangeLabel` ends a short last page where the rows really end rather than where the page could have, and that a negative or `NaN` page clamps to 0 instead of asking for a negative range. |
 | `src/components/admin/TablePager.tsx` | Previous / next plus the range it is showing, shared by both tables so they page identically. Buttons rather than the shadcn `pagination` primitives, which render `<a>` with no `href` and so cannot carry the disabled state the ends of the list need. |
@@ -73,6 +98,9 @@ branch `routine/issue-89` → `Dev` · closes #89 · migration `20261130041605_a
 ### Changed
 | Item | Why |
 |---|---|
+| `fetchBookingsWithStops` groups once, then passes `byBooking.get(b.id) ?? []` | Two lines. Same single query, same result; the work is now linear in the number of stops instead of quadratic in bookings × stops. |
+| `mapBooking` — `.filter(...)` dropped, `.sort(...)` now runs on `stops.slice()` | The filter is redundant once the caller passes a per-booking array. It was also what made the sort safe: `filter` returns a fresh array, so sorting it in place touched nothing the caller held. Sorting the grouped array directly would reorder the map's own array, so `.slice()` restores that. A test asserts the caller's array comes back untouched, because nothing else would catch it. |
+| `mapBooking`'s doc comment says `stops` must be only this booking's | The signature cannot say it, and the old one silently tolerated the whole set. Anyone calling it directly now reads the precondition first. |
 | `useAllRideRequests(page = 0)` returns `PageResult<RideRequest>` | `.range(from, to)` from `pageRange`, and the page is part of the query key. The `["ride_requests"]` prefix that the Realtime subscription invalidates still covers every page of it, so a live change still refreshes the page being looked at. |
 | `useAllBookings(page = 0)` returns `PageResult<Booking>` | Same shape. The sentinel row is dropped *before* `fetchBookingsWithStops` runs, so a page turn never fetches stops for a booking it is not going to show. |
 | Both hooks set `placeholderData: keepPreviousData` | Without it, every page turn unmounts the table for a spinner and the screen jumps. With it the current rows stay put and the pager disables itself while the next page is in flight, via `isPlaceholderData`. |
@@ -84,6 +112,13 @@ branch `routine/issue-89` → `Dev` · closes #89 · migration `20261130041605_a
 ### Verification
 | Command | Result |
 |---|---|
+| `npm ci --legacy-peer-deps` | clean |
+| `npm run lint` | 0 errors, 8 pre-existing shadcn warnings |
+| `npm run typecheck` | clean — app and `e2e/` |
+| `npm test` | 266 passed (262 on `Dev` before this branch) |
+| `npm run build` | clean |
+| `npm run check:bundle` | gzip 168.63 kB of a 200 kB budget — OK |
+| Reverted `useBookings.ts` only and re-ran the suite | 3 failed, 263 passed — the three `groupStopsByBooking` tests cannot resolve the helper, so they track the new arrangement rather than restating it. The mutation test passes against the old code, as it should: the `.filter` it replaces made the sort safe, and `.slice()` is what keeps it safe now. |
 | `npm run lint` | 0 errors, 8 pre-existing shadcn warnings |
 | `npm run typecheck` | clean |
 | `npm test` | 274 passed (262 before this branch) |
@@ -99,6 +134,10 @@ branch `routine/issue-89` → `Dev` · closes #89 · migration `20261130041605_a
 ### Not changed (deliberately)
 | Item | Why |
 |---|---|
+| `mapRoute` / `fetchRoutesWithStops` in `src/hooks/useRoutes.ts` | Identical pattern, identical cost — `stops.filter((s) => s.route_id === r.id)` once per route. #93 names `mapBooking` only, so it is left alone here rather than widened into a two-mapper change; it wants its own issue. |
+| Paging the admin queries | That is #90, which has an open PR. The issue notes #90 may make this unnecessary; it does not — paging bounds the array, grouping removes the quadratic term, and #90 does not touch `fetchBookingsWithStops`. They are independent and compose. |
+| The `#94` / `#88` change-log splice this commit also repairs | Explained in the pull request: the repair already exists on `main` (PR #101) and was never carried back to `Dev`, so this takes `docs/CHANGES.md` from `main` before adding the entry above rather than appending on top of a broken file. No text is reconstructed — it is `main`'s reviewed version verbatim. |
+| The older `#40` / `#39` / `#38` and `#36` / `#35` splices, further down the file | Same damage, older merges, and repairing them means deciding which table rows belong to which issue from the content alone. That is a reconstruction, not a file take, and it needs an issue of its own. |
 | `useMyBookings`, `useOperatorBookings`, `useMyRideRequests`, `useOperatorRideRequests` | All still unbounded, but none of them feeds `useProfileSummaries`, which is the failure this issue is about, and all four are scoped by RLS to one person's or one fleet's rows. `useOperatorBookings` is the one that will want this next; it is not this issue. |
 | `useVehicles()` in `AllBookings` | Still loads the whole fleet to resolve each booking's operator. Paging it would mean a vehicle on this page of bookings might not be in this page of vehicles, which needs a join rather than a bound. Out of scope. |
 | `mapBooking` rescanning the whole stops array per booking | That is #93. Paging caps the array at one page's worth, which makes it cheaper, not correct. |

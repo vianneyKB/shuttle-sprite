@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mapBooking, type DbBooking, type DbStop } from "../useBookings";
+import { groupStopsByBooking, mapBooking, type DbBooking, type DbStop } from "../useBookings";
 import { buildRoutePayload, mapRoute, type DbRoute, type DbRouteStop } from "../useRoutes";
 import { mapAssignedVehicle, mapRideRequest, type DbAssignedVehicle, type DbRideRequest } from "../useRideRequests";
 import {
@@ -48,10 +48,9 @@ describe("mapBooking", () => {
   const stops: DbStop[] = [
     { id: "s2", booking_id: "b1", address: "Sandton", type: "dropoff", stop_order: 1, notes: null },
     { id: "s1", booking_id: "b1", address: "Rosebank", type: "pickup", stop_order: 0, notes: "Gate B" },
-    { id: "sx", booking_id: "other", address: "Elsewhere", type: "stop", stop_order: 0, notes: null },
   ];
 
-  it("coerces numerics, orders stops, and ignores stops from other bookings", () => {
+  it("coerces numerics and orders stops", () => {
     const b = mapBooking(row, stops);
     expect(b.duration).toBe(2.5);
     expect(b.totalPrice).toBe(250);
@@ -60,6 +59,23 @@ describe("mapBooking", () => {
     expect(b.paymentMethod).toBe("prepay");
     expect(b.paymentStatus).toBe("pending");
     expect(b.createdAt).toBeInstanceOf(Date);
+  });
+
+  it("leaves the caller's stop array in its original order", () => {
+    // The grouped arrays are reused by the caller, so sorting must not mutate them.
+    const given = [...stops];
+    mapBooking(row, given);
+    expect(given.map((s) => s.id)).toEqual(["s2", "s1"]);
+  });
+
+  it("takes its stops from the grouped map, so another booking's never leak in", () => {
+    // What fetchBookingsWithStops does: group the one stops query, then map.
+    const byBooking = groupStopsByBooking([
+      ...stops,
+      { id: "sx", booking_id: "other", address: "Elsewhere", type: "stop", stop_order: 0, notes: null },
+    ]);
+    const b = mapBooking(row, byBooking.get(row.id) ?? []);
+    expect(b.stops.map((s) => s.id)).toEqual(["s1", "s2"]);
   });
 
   it("maps the pricing snapshot (currency, subtotal, tax)", () => {
@@ -96,6 +112,26 @@ describe("mapBooking", () => {
     expect(b.taxAmount).toBe(0);
     expect(b.basePriceBreakdown.currency).toBe("ZAR");
     expect(b.basePriceBreakdown.additionalStopFee).toBe(0);
+  });
+});
+
+describe("groupStopsByBooking", () => {
+  const stops: DbStop[] = [
+    { id: "s2", booking_id: "b1", address: "Sandton", type: "dropoff", stop_order: 1, notes: null },
+    { id: "sx", booking_id: "b2", address: "Elsewhere", type: "stop", stop_order: 0, notes: null },
+    { id: "s1", booking_id: "b1", address: "Rosebank", type: "pickup", stop_order: 0, notes: "Gate B" },
+  ];
+
+  it("hands each booking only its own stops", () => {
+    const byBooking = groupStopsByBooking(stops);
+    expect([...byBooking.keys()].sort()).toEqual(["b1", "b2"]);
+    expect(byBooking.get("b1")!.map((s) => s.id)).toEqual(["s2", "s1"]);
+    expect(byBooking.get("b2")!.map((s) => s.id)).toEqual(["sx"]);
+  });
+
+  it("has no entry for a booking with no stops, so the caller falls back to []", () => {
+    expect(groupStopsByBooking(stops).get("b3")).toBeUndefined();
+    expect(groupStopsByBooking([]).size).toBe(0);
   });
 });
 
