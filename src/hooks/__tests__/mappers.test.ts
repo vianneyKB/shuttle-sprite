@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { groupStopsByBooking, mapBooking, type DbBooking, type DbStop } from "../useBookings";
-import { buildRoutePayload, mapRoute, type DbRoute, type DbRouteStop } from "../useRoutes";
+import { buildRoutePayload, groupStopsByRoute, mapRoute, type DbRoute, type DbRouteStop } from "../useRoutes";
 import { mapAssignedVehicle, mapRideRequest, type DbAssignedVehicle, type DbRideRequest } from "../useRideRequests";
 import {
   defaultOperatorSettings,
@@ -169,6 +169,52 @@ describe("mapRoute", () => {
   it("carries the active flag through, so a hidden route reads as hidden", () => {
     expect(mapRoute(route, []).isActive).toBe(true);
     expect(mapRoute({ ...route, is_active: false }, []).isActive).toBe(false);
+  });
+
+  it("leaves the caller's stop array in its original order", () => {
+    // The grouped arrays are reused by the caller, so sorting must not mutate them.
+    const given = [...stops];
+    mapRoute(route, given);
+    expect(given.map((s) => s.id)).toEqual(["b", "a"]);
+  });
+
+  it("takes its stops from the grouped map, so another route's never leak in", () => {
+    // What fetchRoutesWithStops does: group the one stops query, then map.
+    const byRoute = groupStopsByRoute([
+      ...stops,
+      { id: "x", route_id: "other", name: "Elsewhere", description: null, stop_order: 0, lat: 0, lng: 0 },
+    ]);
+    const r = mapRoute(route, byRoute.get(route.id) ?? []);
+    expect(r.stops.map((s) => s.id)).toEqual(["a", "b"]);
+  });
+});
+
+describe("groupStopsByRoute", () => {
+  const stop = (id: string, routeId: string, order: number): DbRouteStop => ({
+    id,
+    route_id: routeId,
+    name: id,
+    description: null,
+    stop_order: order,
+    lat: 0,
+    lng: 0,
+  });
+
+  it("buckets every stop under its own route", () => {
+    const byRoute = groupStopsByRoute([
+      stop("a", "r1", 0),
+      stop("b", "r2", 0),
+      stop("c", "r1", 1),
+    ]);
+    expect([...byRoute.keys()].sort()).toEqual(["r1", "r2"]);
+    expect(byRoute.get("r1")!.map((s) => s.id)).toEqual(["a", "c"]);
+    expect(byRoute.get("r2")!.map((s) => s.id)).toEqual(["b"]);
+  });
+
+  it("returns an empty map for no stops, so a stopless route maps to []", () => {
+    const byRoute = groupStopsByRoute([]);
+    expect(byRoute.size).toBe(0);
+    expect(byRoute.get("r1") ?? []).toEqual([]);
   });
 });
 

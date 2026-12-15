@@ -5,6 +5,41 @@ Full task plan and review: https://claude.ai/artifact/Rcp1nVDs7WbT8Wt2hUFFaz
 
 ---
 
+## 2026-12-15 — #108 mapRoute rescans the whole route_stops array once per route
+branch `routine/issue-108` → `Dev` · closes #108 · no migration
+
+**Why:** the twin #93 left behind, one table over. `fetchRoutesWithStops` fetches every route's stops in one query — correctly, no query per row — then handed that whole array to `mapRoute` for each route, which filtered it back down with `stops.filter((s) => s.route_id === r.id)`. That is routes × stops comparisons on the main thread before the first route renders. The stakes are genuinely lower than the booking case: an operator has tens of routes, not the thousands of bookings an admin screen reaches, so nobody is feeling this today and the issue says as much. It is worth doing anyway because the fix is the same six lines, and leaving one of two identical mappers grouped is how the next reader learns the wrong pattern from the codebase. Grouping once — a single pass building a `Map` keyed by `route_id` — makes it routes + stops, and the `.filter` leaves the mapper.
+
+### Added
+| Item | Why |
+|---|---|
+| `groupStopsByRoute(stops)` in `src/hooks/useRoutes.ts` | One pass bucketing stops by `route_id`, a direct mirror of `groupStopsByBooking` in `src/hooks/useBookings.ts` down to the doc comment, so the two hooks read the same way. Exported because the test needs it and because the shape is the thing worth copying next time. |
+| 4 cases in `src/hooks/__tests__/mappers.test.ts` | Two on `groupStopsByRoute` (buckets each stop under its own route; an empty input gives an empty map, so a stopless route still maps to `[]`). Two alongside the existing `mapBooking` pair: one proves another route's stops cannot leak in now that the mapper no longer filters, one proves the caller's array is left in its original order. |
+
+### Changed
+| Item | Why |
+|---|---|
+| `mapRoute` no longer filters by `route_id`; its doc comment now states `stops` must already be only that route's stops | The filter was the cost. Saying so in the comment is what keeps the next caller from handing it the whole array again — `mapBooking` carries the same line. |
+| `mapRoute` sorts `stops.slice()` rather than `stops` | Needed precisely because the filter went. `.filter` used to hand `.sort` a fresh array; without it, sorting in place would reorder the array held in the grouped `Map`, which the caller reuses. `mapBooking` already does this, and the new ordering test is what would have caught it. |
+| `fetchRoutesWithStops` builds the map once and passes `byRoute.get(r.id) ?? []` | The whole point: group once, not once per route. `?? []` covers a route with no stops, which no longer finds a key in the map. |
+
+### Verification
+| Command | Result |
+|---|---|
+| `npm ci --legacy-peer-deps` | clean install |
+| `npm run lint` | 0 errors, 8 pre-existing shadcn `react-refresh` warnings |
+| `npm run typecheck` | clean, both `tsconfig.app.json` and `tsconfig.e2e.json` |
+| `npm test` | 24 files, 300 tests passed (296 before, 4 new) |
+| `npm run build` | built in 1.26s |
+
+### Not changed (deliberately)
+| Item | Why |
+|---|---|
+| The two other `fetchRoutesWithStops` callers (`useShuttleRoutes`, `useMyRoutes`) | Both go through the one helper, so both got the fix without being touched — as the issue noted. |
+| `docs/CHANGES.md` entries for #93, #92, #91, #90, #89, #40, #39, #38, #36, #35 | Spliced by earlier merges into `Dev`: headings sit adjacent with no `---` between them, and single `### Added` tables now carry rows from two or three different issues. Pre-existing and unrelated to this change, so it is reported in the PR body rather than repaired here. |
+
+---
+
 ## 2026-12-04 — #93 mapBooking rescans the whole stops array once per booking
 branch `routine/issue-93` → `Dev` · closes #93 · no migration
 
